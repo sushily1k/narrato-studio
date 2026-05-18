@@ -46,3 +46,20 @@ checkpoints/
 
 # Ignore generated sample .wav files
 **/*.wav
+
+# HuggingFace model weights (downloaded automatically via from_pretrained)
+*.safetensors
+*.pt
+*.bin
+
+# Virtual environments
+venv/
+env/
+.venv/
+
+# macOS
+.DS_Store
+
+# Environment / secrets
+.env
+.env.*

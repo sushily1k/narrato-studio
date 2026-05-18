@@ -4,7 +4,12 @@ import torch
 import gradio as gr
 from chatterbox.tts_turbo import ChatterboxTurboTTS
 
-DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
+if torch.cuda.is_available():
+    DEVICE = "cuda"
+elif torch.backends.mps.is_available():
+    DEVICE = "mps"
+else:
+    DEVICE = "cpu"
 
 EVENT_TAGS = [
     "[clear throat]", "[sigh]", "[shush]", "[cough]", "[groan]",
@@ -68,8 +73,9 @@ INSERT_TAG_JS = """
 
 def set_seed(seed: int):
     torch.manual_seed(seed)
-    torch.cuda.manual_seed(seed)
-    torch.cuda.manual_seed_all(seed)
+    if DEVICE == "cuda":
+        torch.cuda.manual_seed(seed)
+        torch.cuda.manual_seed_all(seed)
     random.seed(seed)
     np.random.seed(seed)
 
@@ -111,7 +117,7 @@ def generate(
     return (model.sr, wav.squeeze(0).numpy())
 
 
-with gr.Blocks(title="Chatterbox Turbo", css=CUSTOM_CSS) as demo:
+with gr.Blocks(title="Chatterbox Turbo") as demo:
     gr.Markdown("# ⚡ Chatterbox Turbo")
 
     model_state = gr.State(None)
@@ -120,7 +126,7 @@ with gr.Blocks(title="Chatterbox Turbo", css=CUSTOM_CSS) as demo:
         with gr.Column():
             text = gr.Textbox(
                 value="Oh, that's hilarious! [chuckle] Um anyway, we do have a new model in store. It's the SkyNet T-800 series and it's got basically everything. Including AI integration with ChatGPT and um all that jazz. Would you like me to get some prices for you?",
-                label="Text to synthesize (max chars 300)",
+                label=f"Text to synthesize — device: {DEVICE.upper()} (keep under ~250 chars for best quality; use Audiobook app for longer text)",
                 max_lines=5,
                 elem_id="main_textbox"
             )
@@ -183,4 +189,4 @@ if __name__ == "__main__":
     demo.queue(
         max_size=50,
         default_concurrency_limit=1,
-    ).launch(share=True)
+    ).launch(share=True, css=CUSTOM_CSS)

@@ -185,6 +185,7 @@ def generate_audiobook(
                 norm_loudness=do_norm_loudness,
             )
             segments.append(wav.squeeze(0).numpy().astype(np.float32))
+            del wav
             if i < total - 1:
                 segments.append(para_sil if is_para_end else sent_sil)
         except Exception as exc:
@@ -192,6 +193,9 @@ def generate_audiobook(
             failed += 1
             if i < total - 1:
                 segments.append(sent_sil)
+        finally:
+            if DEVICE == "mps":
+                torch.mps.empty_cache()
 
     if not segments:
         raise gr.Error("All chunks failed. Check the terminal for error details.")

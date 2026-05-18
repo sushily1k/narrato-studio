@@ -181,6 +181,7 @@ def generate_chapter(
                 norm_loudness=True,
             )
             segments.append(wav.squeeze(0).numpy().astype(np.float32))
+            del wav  # release tensor immediately; don't wait for next loop iteration
             if i < total - 1:
                 segments.append(para_sil if is_para_end else sent_sil)
             chunk_times.append(time.time() - ct0)
@@ -189,14 +190,20 @@ def generate_chapter(
             failed += 1
             if i < total - 1:
                 segments.append(sent_sil)
+        finally:
+            # Flush MPS cache so GPU memory doesn't accumulate across chunks
+            if DEVICE == "mps":
+                torch.mps.empty_cache()
 
     if not segments:
         return {"ok": False, "reason": "every chunk failed"}
 
     combined = np.concatenate(segments)
+    segments.clear()  # free per-chunk arrays before writing
     sf.write(str(output_path), combined, model.sr)
 
     audio_dur = len(combined) / model.sr
+    del combined  # free the full chapter array after writing
     wall_time = time.time() - t0
     rtf       = wall_time / max(audio_dur, 0.001)   # real-time factor (<1 = faster than real-time)
 

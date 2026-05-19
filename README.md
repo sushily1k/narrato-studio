@@ -18,8 +18,8 @@ This is a fork of [Resemble AI's Chatterbox TTS](https://github.com/resemble-ai/
 
 ## Table of Contents
 
-1. [What you need before starting](#1-what-you-need-before-starting)
-2. [Installation](#2-installation)
+1. [Installation](#1-installation)
+2. [Tools overview](#2-tools-overview)
 3. [Preparing your reference voice](#3-preparing-your-reference-voice)
 4. [Tool A — Quick single-clip TTS (Web UI)](#4-tool-a--quick-single-clip-tts-web-ui)
 5. [Tool B — Audiobook generator (Web UI)](#5-tool-b--audiobook-generator-web-ui)
@@ -30,103 +30,33 @@ This is a fork of [Resemble AI's Chatterbox TTS](https://github.com/resemble-ai/
 
 ---
 
-## 1. What you need before starting
+## 1. Installation
 
-### Hardware
-- A Mac with an **Apple Silicon chip** (M1, M2, M3, or M4). This fork is optimised for the M-series GPU.
-- At least **16 GB unified RAM** recommended (8 GB will work but may be slow).
-- The model weights download automatically on first run (~2 GB). You need a working internet connection the first time.
+Open **Terminal** (press `Cmd + Space`, type `Terminal`, press Enter) and run this single command:
 
-### Software
-You need three things installed on your Mac before you start:
-
-#### a) Homebrew (Mac package manager)
-Open **Terminal** (press `Cmd + Space`, type `Terminal`, press Enter) and run:
 ```bash
-/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
-```
-Follow the on-screen prompts. If it's already installed you'll see `brew` already installed.
-
-#### b) Python 3.11
-```bash
-brew install python@3.11
-```
-Verify it worked:
-```bash
-python3.11 --version
-# Should print: Python 3.11.x
+curl -fsSL https://raw.githubusercontent.com/sushily1k/chatterbox-tts-m2/master/install.sh | bash
 ```
 
-#### c) Git
-```bash
-brew install git
-```
-Verify:
-```bash
-git --version
-# Should print: git version 2.x.x
-```
+The installer handles everything: Homebrew, Python 3.11, Git, the project download, dependencies, and GPU configuration. It takes 5–10 minutes on first run.
+
+When it finishes, **open a new Terminal window** before using any of the tools.
+
+> For a full plain-text guide — including what the installer does step by step, all tool options, and troubleshooting — see **`Install_info.txt`** in the project folder after installation, or read it directly:
+> ```bash
+> cat ~/chatterbox-tts-m2/Install_info.txt
+> ```
 
 ---
 
-## 2. Installation
+## 2. Tools overview
 
-Every command below should be typed into **Terminal** exactly as shown.
-
-### Step 1 — Clone the repository
-
-This downloads the project code to your Mac:
-```bash
-git clone https://github.com/sushily1k/chatterbox-tts-m2.git
-```
-
-Move into the project folder:
-```bash
-cd chatterbox-tts-m2
-```
-
-### Step 2 — Create a virtual environment
-
-A virtual environment keeps this project's dependencies isolated from the rest of your system:
-```bash
-python3.11 -m venv venv
-```
-
-Activate it (you must do this every time you open a new Terminal window):
-```bash
-source venv/bin/activate
-```
-
-You'll know it's active when your Terminal prompt starts with `(venv)`.
-
-### Step 3 — Install dependencies
-
-```bash
-pip install -e .
-```
-
-This installs all required Python packages. It may take 3–5 minutes the first time.
-
-### Step 4 — Set the MPS fallback environment variable
-
-This allows PyTorch to silently fall back to CPU for any operations not yet supported on the Apple GPU:
-```bash
-export PYTORCH_ENABLE_MPS_FALLBACK=1
-```
-
-> **Tip:** To avoid typing this every time, add it to your shell profile:
-> ```bash
-> echo 'export PYTORCH_ENABLE_MPS_FALLBACK=1' >> ~/.zshrc
-> ```
-
-### Step 5 — Verify the device is detected
-
-```bash
-python3.11 -c "import torch; print('MPS:', torch.backends.mps.is_available())"
-# Should print: MPS: True
-```
-
-If it prints `False`, your Mac may not support MPS (requires macOS 12.3 or later and an M-series chip).
+| Tool | Use it for | How to start |
+|------|-----------|--------------|
+| **Audiobook UI** | Converting a single document in a browser | `~/chatterbox-tts-m2/start_audiobook_ui.sh` |
+| **CLI batch generator** | Converting a whole book of chapters overnight | `~/chatterbox-tts-m2/run_audiobook_cli.sh` |
+| **Quick TTS UI** | Short texts or voice testing (under 250 chars) | `python gradio_tts_turbo_app.py` |
+| **Manuscript processor** | Cleaning a Markdown book into plain .txt files | `python process_manuscript.py` |
 
 ---
 

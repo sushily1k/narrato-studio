@@ -1,0 +1,440 @@
+════════════════════════════════════════════════════════════
+  Chatterbox TTS — Apple Silicon Audiobook Edition
+  Installation & Usage Guide
+════════════════════════════════════════════════════════════
+
+This file is a plain-text reference you can read in any text editor
+or print out. It covers everything you need to get started.
+
+
+────────────────────────────────────────────────────────────
+  WHAT IS THIS?
+────────────────────────────────────────────────────────────
+
+Chatterbox TTS is a free, open-source text-to-speech system that
+clones a voice from a short audio clip and uses it to narrate any
+text you give it.
+
+This version is optimised for Apple Silicon Macs (M1/M2/M3/M4)
+and includes tools for converting entire book manuscripts into
+finished audiobook audio files.
+
+It runs entirely on your Mac. Nothing is sent to the internet
+after the first-time model download. There are no API keys,
+subscriptions, or per-minute fees.
+
+
+────────────────────────────────────────────────────────────
+  WHAT YOU NEED
+────────────────────────────────────────────────────────────
+
+Hardware:
+  - An Apple Silicon Mac (M1, M2, M3, or M4 chip)
+  - At least 16 GB RAM recommended
+  - About 3 GB of free disk space (for the model weights)
+  - Internet connection for the first run (model downloads automatically)
+
+Software:
+  - macOS 12.3 (Monterey) or later
+  - That's it — the installer handles the rest
+
+
+────────────────────────────────────────────────────────────
+  INSTALLATION — THE SHORT VERSION
+────────────────────────────────────────────────────────────
+
+Open Terminal (press Cmd+Space, type "Terminal", press Enter)
+and run this single command:
+
+    curl -fsSL https://raw.githubusercontent.com/sushily1k/chatterbox-tts-m2/master/install.sh | bash
+
+That's it. The installer will:
+  1. Check your Mac is compatible
+  2. Install Homebrew (Mac package manager) if not already installed
+  3. Install Python 3.11 if not already installed
+  4. Install Git if not already installed
+  5. Download the project to ~/chatterbox-tts-m2
+  6. Create a private Python environment for the project
+  7. Install all required Python packages
+  8. Configure your Mac for GPU acceleration
+  9. Verify everything works
+  10. Create easy launcher scripts
+
+When it finishes, open a NEW Terminal window before continuing.
+
+
+────────────────────────────────────────────────────────────
+  INSTALLATION — IF YOU ALREADY CLONED THE REPO
+────────────────────────────────────────────────────────────
+
+If you've already downloaded the project folder, open Terminal,
+navigate into the folder, and run:
+
+    bash install.sh
+
+The installer is safe to run more than once — it will skip any
+steps that are already complete.
+
+
+────────────────────────────────────────────────────────────
+  YOUR REFERENCE VOICE
+────────────────────────────────────────────────────────────
+
+All tools need a short audio clip of the voice you want to use.
+The system will clone that voice and use it to narrate your text.
+
+Requirements:
+  - At least 5 seconds long (10–30 seconds is ideal)
+  - Clear speech — no background music, no crowd noise
+  - MP3, WAV, M4A, or FLAC format
+  - English language
+
+How to record on a Mac:
+  1. Open QuickTime Player
+  2. Click File → New Audio Recording
+  3. Click the red record button
+  4. Speak naturally for 15–30 seconds (read any paragraph of text)
+  5. Click the stop button
+  6. Click File → Save and save as voice.m4a or voice.mp3
+
+The better the recording quality, the more accurate the voice clone.
+A quiet room and speaking at your normal pace gives the best results.
+
+
+────────────────────────────────────────────────────────────
+  TOOL 1 — AUDIOBOOK WEB UI (for single documents)
+────────────────────────────────────────────────────────────
+
+Use this to convert a single chapter, article, or document to audio.
+It runs in your web browser.
+
+To start:
+    ~/chatterbox-tts-m2/start_audiobook_ui.sh
+
+Then open your browser and go to:
+    http://localhost:7860
+
+How to use it:
+  1. Paste your text into the large text box
+     OR click "Upload a .txt file" to load a plain text file
+  2. Upload your reference voice clip under "Reference Voice"
+  3. Leave all other settings at their defaults to start
+  4. Click "Generate Audiobook"
+  5. A progress bar shows the status — each chunk is processed in order
+  6. When done, press Play to listen or click "Download WAV" to save
+
+To stop the app:
+    Press Ctrl+C in the Terminal window where it's running
+    or close that Terminal window
+
+
+────────────────────────────────────────────────────────────
+  TOOL 2 — CLI BATCH GENERATOR (for whole books)
+────────────────────────────────────────────────────────────
+
+Use this to convert an entire folder of chapter files to audio
+automatically, without needing the browser open. Ideal for running
+overnight.
+
+STEP 1 — Prepare your text files
+
+  Put each chapter in its own plain .txt file.
+  Name the files so they sort in the correct order, for example:
+
+    01_introduction.txt
+    02_chapter_one.txt
+    03_chapter_two.txt
+    04_chapter_three.txt
+
+  Use two-digit numbers (01, 02, 03... not 1, 2, 3) so the files
+  sort correctly when you have more than 9 chapters.
+
+  The files must be plain text — no bold, no italics, no headings.
+  If your source is a Word document or Markdown file, see Tool 4.
+
+STEP 2 — Run the batch generator
+
+    ~/chatterbox-tts-m2/run_audiobook_cli.sh \
+        --scripts-dir /path/to/your/chapter_files \
+        --reference   /path/to/your/voice.mp3 \
+        --output-dir  /path/to/where/you/want/wav/files
+
+  Replace the three paths with your actual locations.
+  A WAV file is created for each .txt file, with the same name.
+  The output folder is created automatically if it doesn't exist.
+
+  Example with real paths:
+    ~/chatterbox-tts-m2/run_audiobook_cli.sh \
+        --scripts-dir ~/Desktop/my_book_chapters \
+        --reference   ~/Desktop/my_voice.mp3 \
+        --output-dir  ~/Desktop/my_audiobook_wav
+
+STEP 3 — Resume if interrupted
+
+  If the process stops (crash, power cut, you pressed Ctrl+C),
+  add --resume to the same command and run it again:
+
+    ~/chatterbox-tts-m2/run_audiobook_cli.sh \
+        --scripts-dir ~/Desktop/my_book_chapters \
+        --reference   ~/Desktop/my_voice.mp3 \
+        --output-dir  ~/Desktop/my_audiobook_wav \
+        --resume
+
+  --resume skips any chapters that already have a WAV file.
+  Only the remaining chapters are processed.
+
+
+────────────────────────────────────────────────────────────
+  RUNNING IN THE BACKGROUND (so you can close Terminal)
+────────────────────────────────────────────────────────────
+
+To run overnight without keeping Terminal open:
+
+    nohup ~/chatterbox-tts-m2/run_audiobook_cli.sh \
+        --scripts-dir ~/Desktop/my_book_chapters \
+        --reference   ~/Desktop/my_voice.mp3 \
+        --output-dir  ~/Desktop/my_audiobook_wav \
+        --resume > ~/Desktop/audiobook.log 2>&1 &
+
+  - nohup keeps it running after you close Terminal
+  - > ~/Desktop/audiobook.log saves all output to a log file
+  - & runs it in the background
+
+To watch the progress from another Terminal window:
+
+    tail -f ~/Desktop/audiobook.log
+
+  This shows the last few lines of the log and updates live.
+  Press Ctrl+C to stop watching (this does NOT stop the generation).
+
+
+────────────────────────────────────────────────────────────
+  READING THE PROGRESS OUTPUT
+────────────────────────────────────────────────────────────
+
+While running, you will see output like this:
+
+  [ 3/44] 04_chapter_01.txt
+      chunk   1/150  Chapter 1. The beginning of the story.
+      chunk   2/150  The next sentence follows here…  ETA 18m42s
+      chunk   3/150  And so the story continues…  ETA 18m30s
+      ...
+      done  12.4 min audio  |  680s wall  |  RTF 0.91x  |  150/150 ok
+
+  [3/44]         — this is chapter 3 of 44 total
+  chunk 2/150    — processing the 2nd of 150 text segments in this chapter
+  ETA 18m42s     — estimated time remaining for this chapter
+  12.4 min audio — the finished chapter will be 12.4 minutes long
+  680s wall      — it took 680 seconds (11 minutes) to generate
+  RTF 0.91x      — real-time factor: generating at 91% of real-time speed
+  150/150 ok     — all 150 chunks succeeded, nothing was skipped
+
+Lines starting with SKIP mean the chapter already had a WAV file
+and was skipped (only happens in --resume mode).
+
+At the end of the whole batch you will see a summary:
+
+  ════════════════════════════════════════════════════════════
+    DONE
+    Generated : 44 file(s)  (533.0 min of audio)
+    Skipped   : 0 file(s)
+    Failed    : 0 file(s)
+    Wall time : 8h22m10s  (avg RTF 0.91x)
+    Output    : /path/to/output_wav
+  ════════════════════════════════════════════════════════════
+
+
+────────────────────────────────────────────────────────────
+  PROCESSING SPECIFIC CHAPTERS
+────────────────────────────────────────────────────────────
+
+To process only certain chapters, add one of these options:
+
+  # Only chapters 4, 7, and 21:
+  --only 04,07,21
+
+  # From chapter 10 to the end:
+  --start 10
+
+  # Chapters 4 through 8 only:
+  --start 04 --end 08
+
+The values are matched against the start of the filename.
+So --start 10 will match 10_chapter_ten.txt.
+
+
+────────────────────────────────────────────────────────────
+  STOPPING THE BACKGROUND PROCESS
+────────────────────────────────────────────────────────────
+
+To find the process:
+    pgrep -f generate_audiobook_cli
+
+This prints a number (the process ID). Then stop it with:
+    kill <that number>
+
+Example:
+    pgrep -f generate_audiobook_cli
+    → 48291
+    kill 48291
+
+Next time you run with --resume it will continue from where it left off.
+
+
+────────────────────────────────────────────────────────────
+  TOOL 3 — QUICK SINGLE-CLIP TTS (for short text)
+────────────────────────────────────────────────────────────
+
+Use this for short pieces of text (under 250 characters) or to
+quickly test a voice before running a full batch.
+
+To start:
+    source ~/chatterbox-tts-m2/venv/bin/activate
+    python ~/chatterbox-tts-m2/gradio_tts_turbo_app.py
+
+Then open http://localhost:7860 in your browser.
+
+Type your text, upload a reference voice, click Generate.
+
+
+────────────────────────────────────────────────────────────
+  TOOL 4 — MANUSCRIPT PROCESSOR (for Markdown books)
+────────────────────────────────────────────────────────────
+
+If your book is written in Markdown (.md format — as used by most
+writing apps like Obsidian, Ulysses, or exported from Scrivener),
+this tool converts it into clean .txt chapter files ready for the
+batch generator.
+
+It automatically handles:
+  - Removing formatting symbols (**bold**, _italic_, # headings)
+  - Removing fill-in worksheets and tables
+  - Removing URLs and website addresses
+  - Converting bullet point lists to spoken sentences
+  - Condensing legal boilerplate sections
+  - Numbering output files in the correct order
+
+How to use it:
+  1. Open process_manuscript.py in any text editor
+  2. Near the top of the file, set the INPUT path to your .md file
+     and OUTPUT_DIR to where you want the .txt files saved
+  3. Run it:
+
+       source ~/chatterbox-tts-m2/venv/bin/activate
+       python ~/chatterbox-tts-m2/process_manuscript.py
+
+  4. Check the output folder — you'll see numbered .txt files,
+     one per chapter, ready to use with the batch generator
+
+
+────────────────────────────────────────────────────────────
+  COMMON SETTINGS (CLI)
+────────────────────────────────────────────────────────────
+
+These are the most useful options. All have sensible defaults
+so you only need to set them if you want to change something.
+
+  --chunk-size 230
+      How many characters per spoken segment. Lower values
+      (150–180) give more natural pauses and safer quality
+      on very long sentences. Default 230 works for most text.
+
+  --sent-silence 0.40
+      Silence gap (in seconds) inserted between sentences.
+      Increase for a slower, more deliberate pace.
+
+  --para-silence 1.50
+      Silence gap (in seconds) inserted between paragraphs.
+      Increase if you want more breathing room between sections.
+
+  --temperature 0.8
+      Controls variation in the voice. 0.6 = more stable and
+      consistent. 1.0+ = more expressive but can waver.
+
+  --seed 42
+      Set to 42 (or any fixed number) for reproducible results —
+      the same text will produce the same audio every run.
+      Set to 0 for a slightly different result each run.
+
+  --rep-penalty 1.2
+      Prevents the model from repeating phrases. If you hear
+      the voice looping or getting stuck, increase to 1.4.
+
+
+────────────────────────────────────────────────────────────
+  TROUBLESHOOTING
+────────────────────────────────────────────────────────────
+
+Problem: The installer stops with an error
+  Make sure you have an internet connection.
+  Try running the installer again — it skips completed steps.
+
+Problem: "reference audio must be longer than 5 seconds"
+  Your voice clip is too short. Record at least 10 seconds.
+
+Problem: The voice sounds robotic or garbled
+  - Use a quieter recording environment
+  - Try a longer reference clip (20–30 seconds)
+  - Lower --temperature to 0.6
+
+Problem: Generation slowed down or stopped after many chapters
+  This was a known memory issue, now fixed. Make sure you have
+  the latest version by running the installer again.
+
+Problem: "Port 7860 is already in use"
+  The web app is already running. Either use that browser tab,
+  or stop the existing app first:
+      lsof -ti :7860 | xargs kill
+
+Problem: "command not found: python" or "venv not found"
+  Your terminal session needs refreshing. Open a new Terminal
+  window and try again.
+
+Problem: The process was killed overnight
+  Run the same command again with --resume. It will pick up
+  exactly where it left off.
+
+
+────────────────────────────────────────────────────────────
+  FILE LOCATIONS AFTER INSTALLATION
+────────────────────────────────────────────────────────────
+
+  Project folder:     ~/chatterbox-tts-m2/
+  Python environment: ~/chatterbox-tts-m2/venv/
+  Audiobook UI:       ~/chatterbox-tts-m2/start_audiobook_ui.sh
+  CLI launcher:       ~/chatterbox-tts-m2/run_audiobook_cli.sh
+  This file:          ~/chatterbox-tts-m2/Install_info.txt
+
+Model weights are downloaded automatically by Hugging Face to:
+  ~/.cache/huggingface/hub/
+
+
+────────────────────────────────────────────────────────────
+  QUICK REFERENCE CARD
+────────────────────────────────────────────────────────────
+
+Start web UI:
+  ~/chatterbox-tts-m2/start_audiobook_ui.sh
+  → open http://localhost:7860
+
+Run batch (foreground):
+  ~/chatterbox-tts-m2/run_audiobook_cli.sh \
+      --scripts-dir /path/to/scripts \
+      --reference   /path/to/voice.mp3 \
+      --output-dir  /path/to/output \
+      --resume
+
+Run batch (background, log to file):
+  nohup ~/chatterbox-tts-m2/run_audiobook_cli.sh \
+      --scripts-dir /path/to/scripts \
+      --reference   /path/to/voice.mp3 \
+      --output-dir  /path/to/output \
+      --resume > ~/Desktop/audiobook.log 2>&1 &
+
+Watch the log:
+  tail -f ~/Desktop/audiobook.log
+
+Stop background process:
+  kill $(pgrep -f generate_audiobook_cli)
+
+════════════════════════════════════════════════════════════

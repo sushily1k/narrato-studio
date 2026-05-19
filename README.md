@@ -179,3 +179,167 @@ If you find this model useful, please consider citing.
 ```
 ## Disclaimer
 Don't use this model to do bad things. Prompts are sourced from freely available data on the internet.
+
+---
+
+## Apple Silicon (M-series) & Audiobook Tools
+
+This fork adds Apple Silicon MPS GPU support and two tools for long-form audiobook production.
+
+### Setup
+
+```bash
+git clone https://github.com/sushily1k/chatterbox-tts-m2.git
+cd chatterbox-tts-m2
+python -m venv venv
+source venv/bin/activate
+pip install -e .
+```
+
+MPS is auto-detected — no extra configuration needed on M1/M2/M3/M4 Macs.
+
+---
+
+### 1. Gradio Audiobook UI (`gradio_audiobook_app.py`)
+
+A web UI for converting long-form text to speech with sentence-aware chunking, paragraph silences, and WAV download.
+
+```bash
+python gradio_audiobook_app.py
+# Open http://localhost:7860
+```
+
+- Paste text or upload a `.txt` file
+- Upload a reference voice clip (MP3 or WAV, **must be > 5 seconds**)
+- Adjust chunk size and silence settings, then click **Generate Audiobook**
+- Download the result as a WAV file
+
+---
+
+### 2. CLI Batch Audiobook Generator (`generate_audiobook_cli.py`)
+
+Converts a folder of numbered `.txt` script files to WAV in one shot. The model and reference voice are loaded once and reused for every chapter — far more efficient than the UI for large batches.
+
+#### Basic usage
+
+```bash
+python generate_audiobook_cli.py \
+    --scripts-dir /path/to/audiobook_scripts \
+    --reference   /path/to/voice.mp3 \
+    --output-dir  /path/to/output_wav
+```
+
+#### Resume after interruption
+
+```bash
+python generate_audiobook_cli.py \
+    --scripts-dir /path/to/audiobook_scripts \
+    --reference   /path/to/voice.mp3 \
+    --output-dir  /path/to/output_wav \
+    --resume
+```
+
+`--resume` skips any `.wav` files that already exist in the output directory.
+
+#### Process a chapter range
+
+```bash
+# Chapters 4 through 8 only:
+python generate_audiobook_cli.py ... --start 04 --end 08
+
+# Specific chapters:
+python generate_audiobook_cli.py ... --only 04,07,21
+
+# From chapter 21 to the end:
+python generate_audiobook_cli.py ... --start 21
+```
+
+#### Reference voice
+
+- Provide any MP3, WAV, M4A, or FLAC file longer than **5 seconds**
+- MP3 files are automatically converted to WAV before processing
+- Use a clean recording of the target voice — no background music or noise
+
+#### Preparing script files
+
+- Scripts must be plain `.txt` files
+- Files are processed in alphabetical/numerical order (e.g. `01_intro.txt`, `02_chapter.txt`)
+- Each file becomes one output WAV with the same base name
+- Keep individual files under ~50,000 words; very large files will take a long time per chapter
+
+#### All options
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--scripts-dir DIR` | required | Folder of numbered `.txt` files |
+| `--reference AUDIO` | required | Reference voice file (MP3/WAV, > 5 sec) |
+| `--output-dir DIR` | required | Where output `.wav` files are written |
+| `--resume` | off | Skip files that already have a matching output WAV |
+| `--start PREFIX` | — | Start from the first file whose name begins with PREFIX |
+| `--end PREFIX` | — | Stop after the last file whose name begins with PREFIX |
+| `--only PREFIXES` | — | Comma-separated list of filename prefixes to process |
+| `--chunk-size N` | 230 | Max characters per TTS chunk |
+| `--sent-silence SEC` | 0.40 | Silence gap between sentences |
+| `--para-silence SEC` | 1.50 | Silence gap between paragraphs |
+| `--temperature` | 0.8 | Sampling temperature |
+| `--top-p` | 0.95 | Top-P sampling |
+| `--top-k` | 1000 | Top-K sampling |
+| `--rep-penalty` | 1.2 | Repetition penalty |
+| `--min-p` | 0.0 | Min-P sampling (0 = disabled) |
+| `--seed` | 42 | Random seed (0 = random each run) |
+
+#### Monitoring progress / tailing the log
+
+The script prints chunk-level progress with ETA to stdout. If running in the background, tail the output file:
+
+```bash
+# If launched via Claude Code or nohup:
+tail -f /path/to/output.log
+
+# To run in background and log yourself:
+nohup python generate_audiobook_cli.py \
+    --scripts-dir /path/to/scripts \
+    --reference   /path/to/voice.mp3 \
+    --output-dir  /path/to/wav \
+    --resume > audiobook.log 2>&1 &
+
+tail -f audiobook.log
+```
+
+Sample output while running:
+
+```
+[ 3/44] 04_chapter_01_the_wealth_assessment.txt
+    chunk   1/150  Chapter 1. The Wealth Assessment.
+    chunk   2/150  The moment you understand your relationship with money…  ETA 38m12s
+    chunk   3/150  Most people never take stock of where they actually stand…  ETA 37m44s
+    ...
+    done  12.4 min audio  |  680s wall  |  RTF 0.91x  |  150/150 chunks ok
+```
+
+#### Final summary
+
+At the end of a batch run the script prints:
+
+```
+════════════════════════════════════════════════════════════
+  DONE
+  Generated : 18 file(s)  (250.0 min of audio)
+  Skipped   : 26 file(s)
+  Failed    : 0 file(s)
+  Wall time : 3h46m05s  (avg RTF 0.90x)
+  Output    : /path/to/output_wav
+════════════════════════════════════════════════════════════
+```
+
+---
+
+### 3. Manuscript Processor (`process_manuscript.py`)
+
+Converts a Markdown book manuscript into clean, TTS-ready `.txt` script files — stripping formatting, tables, worksheets, URLs, and legal boilerplate.
+
+```bash
+python process_manuscript.py
+```
+
+Edit the `INPUT` and `OUTPUT_DIR` paths at the top of the script before running. Outputs one numbered `.txt` file per chapter, ready to feed directly into the CLI batch generator.

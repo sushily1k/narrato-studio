@@ -47,6 +47,13 @@ checkpoints/
 # Ignore generated sample .wav files
 **/*.wav
 
+# Voice reference files (personal audio — add your own to voices/)
+voices/*.mp3
+voices/*.wav
+voices/*.m4a
+voices/*.flac
+voices/*/reference.*
+
 # HuggingFace model weights (downloaded automatically via from_pretrained)
 *.safetensors
 *.pt

@@ -75,3 +75,6 @@ studio/node_modules/
 # Environment / secrets
 .env
 .env.*
+
+# Claude Code agent worktrees
+.claude/worktrees/

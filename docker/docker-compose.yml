@@ -1,0 +1,39 @@
+version: "3.9"
+
+services:
+  api:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.api
+    ports:
+      - "8765:8765"
+    volumes:
+      - ../voices:/app/voices
+      - narrato_output:/app/output
+    environment:
+      - NARRATO_VOICES_DIR=/app/voices
+      - NARRATO_OUTPUT_DIR=/app/output
+      - NARRATO_STORAGE_BACKEND=local
+      - NARRATO_QUEUE_BACKEND=memory
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8765/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  studio:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile.studio
+    ports:
+      - "3000:3000"
+    environment:
+      - NEXT_PUBLIC_API_URL=http://localhost:8765
+    depends_on:
+      api:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  narrato_output:

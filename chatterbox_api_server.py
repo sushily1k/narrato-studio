@@ -170,6 +170,8 @@ app = FastAPI(
     version="1.0.0",
 )
 
+from chatterbox_api_v2 import router as v2_router
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -194,12 +196,17 @@ async def startup_event():
     print(f"[chatterbox-api] Loading model on {DEVICE}…", flush=True)
     MODEL = ChatterboxTurboTTS.from_pretrained(DEVICE)
     print(f"[chatterbox-api] Model ready. Voices dir: {VOICES_DIR.resolve()}", flush=True)
+    from chatterbox_api_v2 import set_server_state
+    set_server_state(MODEL, VOICES_DIR)
     voices = list(VOICES_DIR.glob("*")) if VOICES_DIR.exists() else []
     if voices:
         print(f"[chatterbox-api] Available voices: {[v.stem for v in voices]}", flush=True)
     else:
         print(f"[chatterbox-api] WARNING: No voices found in {VOICES_DIR.resolve()}", flush=True)
         print(f"[chatterbox-api]   Add a WAV or MP3 file, e.g.: voices/default.wav", flush=True)
+
+
+app.include_router(v2_router)
 
 
 @app.get("/v1/models")

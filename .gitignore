@@ -66,6 +66,11 @@ env/
 
 # macOS
 .DS_Store
+**/.DS_Store
+
+# Next.js
+studio/.next/
+studio/node_modules/
 
 # Environment / secrets
 .env

@@ -29,7 +29,9 @@ dependencies = [
     "gradio==6.8.0",
     "pyloudnorm",
     "omegaconf",
-    "num2words>=0.5.13"
+    "num2words>=0.5.13",
+    "pydantic-settings>=2.0",
+    "openai-whisper"
 ]
 
 [project.optional-dependencies]

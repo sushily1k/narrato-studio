@@ -28,8 +28,15 @@ dependencies = [
     "pykakasi==2.3.0",
     "gradio==6.8.0",
     "pyloudnorm",
-    "omegaconf"
+    "omegaconf",
+    "num2words>=0.5.13"
 ]
+
+[project.optional-dependencies]
+docx = ["python-docx>=1.1.0"]
+
+[project.scripts]
+chatterbox-clean = "chatterbox.manuscript:main"
 
 [project.urls]
 Homepage = "https://github.com/resemble-ai/chatterbox"

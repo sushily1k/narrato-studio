@@ -78,3 +78,7 @@ studio/node_modules/
 
 # Claude Code agent worktrees
 .claude/worktrees/
+
+# Narrato project state (runtime file, not source)
+.narrato_project.json
+output/

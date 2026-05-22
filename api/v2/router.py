@@ -104,6 +104,7 @@ class ChapterOut(BaseModel):
     estimated_minutes: float
     status:            str
     warnings:          list[str]
+    output_url:        str | None = None
 
 
 class ChapterUpdateRequest(BaseModel):
@@ -199,6 +200,7 @@ def _make_chapter_out(rec: dict[str, Any]) -> ChapterOut:
         estimated_minutes=_estimate_minutes(wc),
         status=rec["status"],
         warnings=rec.get("warnings", []),
+        output_url=rec.get("output_url"),
     )
 
 

@@ -25,9 +25,14 @@ from typing import Any
 import numpy as np
 import soundfile as sf
 import torch
-from fastapi import APIRouter, BackgroundTasks, File, Form, HTTPException, UploadFile
+from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, UploadFile
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
+
+from api.core.auth import User, get_current_user
+from api.core.queue import InMemoryQueue, JobStatus as QStatus
+from api.core.settings import settings
+from api.core.storage import LocalStorage
 
 router = APIRouter(prefix="/v2", tags=["v2"])
 
@@ -45,6 +50,11 @@ _project: dict[str, Any] = {
 }
 
 _PROJECT_FILE = Path(".narrato_project.json")
+
+# Storage and queue abstractions (v1: local file system + in-memory)
+# Swap LocalStorage → S3Storage and InMemoryQueue → RedisQueue for v2 cloud.
+_storage = LocalStorage(settings.output_dir)
+_queue = InMemoryQueue()
 
 # Injected from api/main.py startup
 _MODEL = None
@@ -490,7 +500,10 @@ def _apply_cleanup(chapters: list[dict[str, Any]], opts: CleanupOptions) -> list
 
 
 @router.post("/ingest", summary="Upload manuscript — return raw chapter list")
-async def ingest_raw(file: UploadFile = File(...)) -> dict[str, Any]:
+async def ingest_raw(
+    file: UploadFile = File(...),
+    user: User = Depends(get_current_user),
+) -> dict[str, Any]:
     global _chapters, _project
     content = (await file.read()).decode("utf-8", errors="replace")
     filename = file.filename or "manuscript.txt"
@@ -513,6 +526,7 @@ async def ingest_raw(file: UploadFile = File(...)) -> dict[str, Any]:
 async def ingest_clean(
     file:    UploadFile = File(...),
     options: str        = Form("{}"),
+    user:    User       = Depends(get_current_user),
 ) -> dict[str, Any]:
     global _chapters, _project
     content = (await file.read()).decode("utf-8", errors="replace")
@@ -542,6 +556,7 @@ async def ingest_clean(
 async def ingest_preview(
     file:    UploadFile = File(...),
     options: str        = Form("{}"),
+    user:    User       = Depends(get_current_user),
 ) -> dict[str, Any]:
     content = (await file.read()).decode("utf-8", errors="replace")
     filename = file.filename or "manuscript.txt"
@@ -571,7 +586,7 @@ async def ingest_preview(
 # ---------------------------------------------------------------------------
 
 @router.get("/project", summary="Get current project state")
-async def get_project() -> dict[str, Any]:
+async def get_project(user: User = Depends(get_current_user)) -> dict[str, Any]:
     active_jobs = [jid for jid, j in _jobs.items() if j["status"] in ("queued", "running")]
     return {
         "project": _project,
@@ -585,20 +600,24 @@ async def get_project() -> dict[str, Any]:
 
 
 @router.get("/chapters", summary="List all chapters")
-async def list_chapters() -> list[dict[str, Any]]:
+async def list_chapters(user: User = Depends(get_current_user)) -> list[dict[str, Any]]:
     chapters = sorted(_chapters.values(), key=lambda c: c["index"])
     return [_make_chapter_out(ch).model_dump() for ch in chapters]
 
 
 @router.get("/chapters/{chapter_id}", summary="Get single chapter")
-async def get_chapter(chapter_id: str) -> dict[str, Any]:
+async def get_chapter(chapter_id: str, user: User = Depends(get_current_user)) -> dict[str, Any]:
     if chapter_id not in _chapters:
         raise HTTPException(404, detail=f"Chapter '{chapter_id}' not found.")
     return _make_chapter_out(_chapters[chapter_id]).model_dump()
 
 
 @router.put("/chapters/{chapter_id}", summary="Update chapter text")
-async def update_chapter(chapter_id: str, body: ChapterUpdateRequest) -> dict[str, Any]:
+async def update_chapter(
+    chapter_id: str,
+    body: ChapterUpdateRequest,
+    user: User = Depends(get_current_user),
+) -> dict[str, Any]:
     if chapter_id not in _chapters:
         raise HTTPException(404, detail=f"Chapter '{chapter_id}' not found.")
     ch = _chapters[chapter_id]
@@ -612,7 +631,7 @@ async def update_chapter(chapter_id: str, body: ChapterUpdateRequest) -> dict[st
 
 
 @router.post("/chapters/{chapter_id}/approve", summary="Approve chapter for generation")
-async def approve_chapter(chapter_id: str) -> dict[str, Any]:
+async def approve_chapter(chapter_id: str, user: User = Depends(get_current_user)) -> dict[str, Any]:
     if chapter_id not in _chapters:
         raise HTTPException(404, detail=f"Chapter '{chapter_id}' not found.")
     ch = _chapters[chapter_id]
@@ -624,7 +643,7 @@ async def approve_chapter(chapter_id: str) -> dict[str, Any]:
 
 
 @router.post("/chapters/approve-all", summary="Approve all pending chapters")
-async def approve_all_chapters() -> dict[str, Any]:
+async def approve_all_chapters(user: User = Depends(get_current_user)) -> dict[str, Any]:
     count = 0
     for ch in _chapters.values():
         if ch["status"] == "pending" and ch["text"].strip():
@@ -641,12 +660,14 @@ async def approve_all_chapters() -> dict[str, Any]:
 async def _run_generation_job(job_id: str, req: GenerateJobRequest) -> None:
     job = _jobs[job_id]
     job["status"] = "running"
+    _queue.update(job_id, status=QStatus.RUNNING)
 
     try:
         model, voices_dir = _get_model_and_voices_dir()
     except HTTPException as exc:
         job["status"] = "failed"
         job["errors"].append(exc.detail)
+        _queue.update(job_id, status=QStatus.FAILED, error=exc.detail)
         return
 
     voice_path = _resolve_voice(req.voice, voices_dir)
@@ -672,10 +693,6 @@ async def _run_generation_job(job_id: str, req: GenerateJobRequest) -> None:
 
     sent_sil = np.zeros(int(model.sr * req.sent_silence), dtype=np.float32)
     para_sil = np.zeros(int(model.sr * req.para_silence), dtype=np.float32)
-
-    from api.core.settings import settings
-    output_dir = Path(_project.get("output_dir") or settings.output_dir)
-    output_dir.mkdir(parents=True, exist_ok=True)
 
     chapter_ids = job["chapter_ids"]
     chapters_to_run = [_chapters[cid] for cid in chapter_ids if cid in _chapters]
@@ -744,11 +761,14 @@ async def _run_generation_job(job_id: str, req: GenerateJobRequest) -> None:
         if segments and chapter_ok:
             combined = np.concatenate(segments)
             segments.clear()
-            out_path = output_dir / f"{ch['slug']}.wav"
-            sf.write(str(out_path), combined, model.sr)
+            key = f"{ch['slug']}.wav"
+            _storage.save(key, _wav_bytes(combined, model.sr))
             del combined
             ch["status"] = "done"
-            ch["output_wav"] = str(out_path)
+            ch["output_key"] = key
+            ch["output_url"] = _storage.url(key)
+            # Keep output_wav for backward compat with export/repair endpoints
+            ch["output_wav"] = str(settings.output_dir / key)
         else:
             ch["status"] = "failed" if job["status"] != "cancelled" else "pending"
 
@@ -757,13 +777,18 @@ async def _run_generation_job(job_id: str, req: GenerateJobRequest) -> None:
 
     if job["status"] != "cancelled":
         job["status"] = "done"
+        _queue.update(job_id, status=QStatus.DONE)
     job["current_chapter"] = None
     job["current_chunk"] = None
     job["eta_seconds"] = None
 
 
 @router.post("/generate", summary="Start batch generation job", response_model=JobStatusOut)
-async def start_generation(req: GenerateJobRequest, background_tasks: BackgroundTasks) -> JobStatusOut:
+async def start_generation(
+    req: GenerateJobRequest,
+    background_tasks: BackgroundTasks,
+    user: User = Depends(get_current_user),
+) -> JobStatusOut:
     if req.chapter_ids is None:
         chapter_ids = [
             ch["id"] for ch in sorted(_chapters.values(), key=lambda c: c["index"])
@@ -779,7 +804,10 @@ async def start_generation(req: GenerateJobRequest, background_tasks: Background
     if missing:
         raise HTTPException(404, detail=f"Unknown chapter IDs: {missing}")
 
-    job_id = str(uuid.uuid4())
+    # Register with queue abstraction (swappable to Redis in v2)
+    q_job = _queue.enqueue("generate", {"chapter_ids": chapter_ids, "request": req.model_dump()})
+    job_id = q_job.id
+
     job: dict[str, Any] = {
         "job_id":             job_id,
         "status":             "queued",
@@ -806,7 +834,10 @@ async def start_generation(req: GenerateJobRequest, background_tasks: Background
 
 
 @router.get("/generate/{job_id}", summary="Poll generation job status", response_model=JobStatusOut)
-async def get_job_status(job_id: str) -> JobStatusOut:
+async def get_job_status(
+    job_id: str,
+    user: User = Depends(get_current_user),
+) -> JobStatusOut:
     if job_id not in _jobs:
         raise HTTPException(404, detail=f"Job '{job_id}' not found.")
     j = _jobs[job_id]
@@ -820,18 +851,25 @@ async def get_job_status(job_id: str) -> JobStatusOut:
 
 
 @router.post("/generate/{job_id}/cancel", summary="Cancel a running job")
-async def cancel_job(job_id: str) -> dict[str, str]:
+async def cancel_job(
+    job_id: str,
+    user: User = Depends(get_current_user),
+) -> dict[str, str]:
     if job_id not in _jobs:
         raise HTTPException(404, detail=f"Job '{job_id}' not found.")
     j = _jobs[job_id]
     if j["status"] not in ("queued", "running"):
         raise HTTPException(409, detail=f"Job is already '{j['status']}'.")
     j["status"] = "cancelled"
+    _queue.cancel(job_id)
     return {"job_id": job_id, "status": "cancelled"}
 
 
 @router.delete("/generate/{job_id}", summary="Delete a completed job record")
-async def delete_job(job_id: str) -> dict[str, str]:
+async def delete_job(
+    job_id: str,
+    user: User = Depends(get_current_user),
+) -> dict[str, str]:
     if job_id not in _jobs:
         raise HTTPException(404, detail=f"Job '{job_id}' not found.")
     if _jobs[job_id]["status"] in ("queued", "running"):
@@ -845,7 +883,7 @@ async def delete_job(job_id: str) -> dict[str, str]:
 # ---------------------------------------------------------------------------
 
 @router.get("/voices", summary="List available voices")
-async def list_voices() -> list[dict[str, Any]]:
+async def list_voices(user: User = Depends(get_current_user)) -> list[dict[str, Any]]:
     _, voices_dir = _get_model_and_voices_dir()
     voices = []
     if not voices_dir.exists():
@@ -867,7 +905,11 @@ async def list_voices() -> list[dict[str, Any]]:
 
 
 @router.post("/voices", summary="Upload a new reference voice")
-async def upload_voice(file: UploadFile = File(...), name: str = Form("")) -> dict[str, str]:
+async def upload_voice(
+    file: UploadFile = File(...),
+    name: str = Form(""),
+    user: User = Depends(get_current_user),
+) -> dict[str, str]:
     _, voices_dir = _get_model_and_voices_dir()
     voices_dir.mkdir(parents=True, exist_ok=True)
     filename = file.filename or "voice.wav"
@@ -882,7 +924,7 @@ async def upload_voice(file: UploadFile = File(...), name: str = Form("")) -> di
 
 
 @router.delete("/voices/{voice_name}", summary="Remove a voice")
-async def delete_voice(voice_name: str) -> dict[str, str]:
+async def delete_voice(voice_name: str, user: User = Depends(get_current_user)) -> dict[str, str]:
     _, voices_dir = _get_model_and_voices_dir()
     deleted: list[str] = []
     for ext in VOICE_EXTENSIONS:
@@ -900,7 +942,7 @@ async def delete_voice(voice_name: str) -> dict[str, str]:
 
 
 @router.post("/voices/{voice_name}/preview", summary="Generate short voice preview clip")
-async def voice_preview(voice_name: str) -> Response:
+async def voice_preview(voice_name: str, user: User = Depends(get_current_user)) -> Response:
     audio, sr = _generate_wav_for_text(
         text="Hello! This is a preview of this voice.",
         voice=voice_name, temperature=0.8, seed=42,
@@ -913,7 +955,7 @@ async def voice_preview(voice_name: str) -> Response:
 # ---------------------------------------------------------------------------
 
 @router.post("/repair/clip", summary="Generate replacement audio clip")
-async def repair_clip(req: RepairClipRequest) -> Response:
+async def repair_clip(req: RepairClipRequest, user: User = Depends(get_current_user)) -> Response:
     audio, sr = _generate_wav_for_text(
         text=req.text, voice=req.voice,
         temperature=req.temperature, seed=req.seed,
@@ -922,7 +964,7 @@ async def repair_clip(req: RepairClipRequest) -> Response:
 
 
 @router.post("/repair/patch", summary="Auto-patch: Whisper-locate bad phrase and splice replacement")
-async def repair_patch(req: RepairPatchRequest) -> Response:
+async def repair_patch(req: RepairPatchRequest, user: User = Depends(get_current_user)) -> Response:
     if req.chapter_id not in _chapters:
         raise HTTPException(404, detail=f"Chapter '{req.chapter_id}' not found.")
 
@@ -991,7 +1033,11 @@ async def repair_patch(req: RepairPatchRequest) -> Response:
 
 
 @router.post("/repair/regen", summary="Regenerate entire chapter with current script")
-async def repair_regen(req: RepairRegenRequest, background_tasks: BackgroundTasks) -> dict[str, Any]:
+async def repair_regen(
+    req: RepairRegenRequest,
+    background_tasks: BackgroundTasks,
+    user: User = Depends(get_current_user),
+) -> dict[str, Any]:
     if req.chapter_id not in _chapters:
         raise HTTPException(404, detail=f"Chapter '{req.chapter_id}' not found.")
 
@@ -1030,7 +1076,7 @@ async def repair_regen(req: RepairRegenRequest, background_tasks: BackgroundTask
 # ---------------------------------------------------------------------------
 
 @router.post("/export", summary="Merge chapters into WAV or MP3")
-async def export_audiobook(req: ExportRequest) -> Response:
+async def export_audiobook(req: ExportRequest, user: User = Depends(get_current_user)) -> Response:
     if req.chapter_ids is None:
         selected = [
             ch for ch in sorted(_chapters.values(), key=lambda c: c["index"])
@@ -1103,7 +1149,10 @@ async def export_audiobook(req: ExportRequest) -> Response:
 # ---------------------------------------------------------------------------
 
 @router.post("/watermark/check", summary="Detect Perth watermark in audio file")
-async def watermark_check(file: UploadFile = File(...)) -> dict[str, Any]:
+async def watermark_check(
+    file: UploadFile = File(...),
+    user: User = Depends(get_current_user),
+) -> dict[str, Any]:
     data = await file.read()
     tmp = Path(tempfile.mktemp(suffix=Path(file.filename or "audio.wav").suffix))
     tmp.write_bytes(data)

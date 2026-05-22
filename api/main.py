@@ -23,10 +23,12 @@ import numpy as np
 import soundfile as sf
 import torch
 import uvicorn
-from fastapi import FastAPI, HTTPException, Response
+from fastapi import Depends, FastAPI, HTTPException, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
+
+from api.core.auth import User, get_current_user
 
 os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
 
@@ -216,7 +218,7 @@ async def list_models():
 
 
 @app.post("/v1/audio/speech")
-async def text_to_speech(request: TTSRequest):
+async def text_to_speech(request: TTSRequest, user: User = Depends(get_current_user)):
     if not request.input or not request.input.strip():
         raise HTTPException(status_code=400, detail="'input' text is required.")
 

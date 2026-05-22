@@ -1,0 +1,44 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+htmlcov/
+.coverage
+dist/
+*.egg-info/
+
+# Node / Next.js
+studio/node_modules/
+studio/.next/
+studio/.turbo/
+
+# Audio output (mounted as a volume)
+output/
+
+# Models and large binaries
+*.pt
+*.pth
+*.safetensors
+models/
+
+# Dev / test
+tests/
+notebooks/
+*.jsonl
+*.log
+
+# Git / CI
+.git/
+.github/
+.claude/
+
+# Env
+.env
+.env.*
+!.env.example
+
+# macOS
+.DS_Store

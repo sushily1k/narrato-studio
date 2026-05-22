@@ -1,5 +1,94 @@
 ![Chatterbox Turbo Image](./Chatterbox-Turbo.jpg)
 
+# Narrato Studio
+
+**Local-first voice-cloning audiobook studio** — powered by [Resemble AI's Chatterbox Turbo TTS](https://github.com/resemble-ai/chatterbox) (MIT).
+
+Upload a manuscript → clean & edit scripts → generate with your voice → repair & export.  
+Runs 100% locally. No cloud required. Apple Silicon (MPS), CUDA, or CPU.
+
+---
+
+## Quick start
+
+### Docker Compose (recommended)
+
+```bash
+# 1. Clone
+git clone https://github.com/sushily1k/chatterbox-tts-m2 narrato && cd narrato
+
+# 2. Add a reference voice (WAV or MP3, ≥5 s of speech)
+cp /path/to/your/voice.mp3 voices/default.mp3
+
+# 3. Start
+docker compose -f docker/docker-compose.yml up
+
+# Studio → http://localhost:3000
+# API    → http://localhost:8765/docs
+```
+
+> First startup downloads the ~1 GB model from Hugging Face. Subsequent starts are instant.
+
+### Local dev
+
+```bash
+# Python API
+pip install -e ".[docx]"
+python -m api.main           # http://localhost:8765
+
+# Next.js studio (separate terminal)
+cd studio
+npm install
+npm run dev                  # http://localhost:3000
+```
+
+Copy `.env.example` → `.env` to override defaults.
+
+---
+
+## Workflow
+
+| Step | Page | What you do |
+|------|------|-------------|
+| 1 | **Ingest** | Upload `.docx` or `.txt`, configure cleanup, preview & confirm |
+| 2 | **Editor** | Review each chapter, make edits, approve the ones you want to generate |
+| 3 | **Generate** | Pick a voice, adjust settings, generate — live progress, per-chapter audio |
+| 4 | **Repair** | Generate a test clip · Auto-patch a phrase with Whisper · Re-generate a chapter |
+| 5 | **Export** | Download the full audiobook as WAV or MP3 |
+
+---
+
+## Architecture
+
+```
+narrato/
+├── api/            # FastAPI backend (Python)
+│   ├── main.py     #   entrypoint — loads TTS model, mounts v2 router
+│   ├── core/       #   settings · auth stub · StorageBackend · JobQueue
+│   └── v2/router.py #  22 REST endpoints: ingest, chapters, generate, repair, export, voices
+├── src/chatterbox/ # Chatterbox Turbo TTS engine (Resemble AI, MIT)
+├── studio/         # Next.js 16 frontend (App Router, shadcn/ui)
+│   ├── app/        #   5 pages: ingest, editor, generate, repair, export + voices
+│   ├── components/ #   shared UI components
+│   └── lib/        #   types.ts · api.ts (typed fetch client)
+├── docker/         # Dockerfile.api · Dockerfile.studio · docker-compose.yml
+└── voices/         # Drop reference audio files here (WAV / MP3)
+```
+
+**Backend abstractions** (swappable for cloud in v2):
+- `StorageBackend` — `LocalStorage` (dev) → `S3Storage` (prod)
+- `JobQueue` — `InMemoryQueue` (dev) → `RedisQueue` (prod)
+- `get_current_user()` — stub (always `local`) → Clerk JWT (prod)
+
+---
+
+## Legacy CLI tools
+
+The original Chatterbox TTS CLI tools are still available for batch generation from the command line.  
+See the full guide below.
+
+---
+
 # Chatterbox TTS — Apple Silicon Audiobook Edition
 
 [![listen demo samples](https://img.shields.io/badge/listen-demo_samples-blue)](https://resemble-ai.github.io/chatterbox_turbo_demopage/)

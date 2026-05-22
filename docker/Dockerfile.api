@@ -15,10 +15,9 @@ RUN pip install --no-cache-dir -e ".[docx]"
 # Copy source
 COPY src/ src/
 COPY api/ api/
-COPY voices/ voices/
 
-# Create output dir
-RUN mkdir -p output
+# Create runtime dirs (voices are volume-mounted at run time)
+RUN mkdir -p voices output
 
 EXPOSE 8765
 

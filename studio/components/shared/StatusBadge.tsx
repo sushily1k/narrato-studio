@@ -10,8 +10,8 @@ const statusConfig: Record<
     label: "Pending",
     className: "bg-zinc-800 text-zinc-400 border-zinc-700",
   },
-  queued: {
-    label: "Queued",
+  approved: {
+    label: "Approved",
     className: "bg-blue-500/10 text-blue-400 border-blue-500/30",
   },
   generating: {

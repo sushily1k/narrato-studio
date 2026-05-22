@@ -54,7 +54,7 @@ export function Sidebar() {
       <div className="flex h-14 items-center gap-2.5 border-b border-white/[0.06] px-4">
         <BookHeadphones className="h-5 w-5 text-indigo-400" />
         <span className="text-sm font-semibold tracking-tight text-white">
-          Chatterbox Studio
+          Narrato
         </span>
       </div>
 

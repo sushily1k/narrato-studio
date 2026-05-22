@@ -8,6 +8,7 @@ import type {
   HeadingMode,
   TableMode,
   UrlMode,
+  WorksheetMode,
 } from "@/lib/types";
 
 interface CleanupWizardProps {
@@ -19,15 +20,10 @@ interface RadioGroupProps<T extends string> {
   name: string;
   value: T;
   onChange: (v: T) => void;
-  options: { value: T; label: string; description?: string }[];
+  options: { value: T; label: string }[];
 }
 
-function RadioGroup<T extends string>({
-  name,
-  value,
-  onChange,
-  options,
-}: RadioGroupProps<T>) {
+function RadioGroup<T extends string>({ name, value, onChange, options }: RadioGroupProps<T>) {
   return (
     <div className="flex flex-wrap gap-2">
       {options.map((opt) => (
@@ -67,10 +63,15 @@ function RadioGroup<T extends string>({
   );
 }
 
-const SectionLabel = ({ children }: { children: React.ReactNode }) => (
-  <p className="mb-2 text-xs font-semibold uppercase tracking-widest text-zinc-600">
+const Section = ({ title, children }: { title: string; children: React.ReactNode }) => (
+  <div className="rounded-xl border border-white/[0.06] bg-white/[0.02] p-4">
+    <p className="mb-2 text-xs font-semibold uppercase tracking-widest text-zinc-600">{title}</p>
     {children}
-  </p>
+  </div>
+);
+
+const SectionLabel = ({ children }: { children: React.ReactNode }) => (
+  <Label className="mb-2.5 block text-sm text-zinc-300">{children}</Label>
 );
 
 export function CleanupWizard({ options, onChange }: CleanupWizardProps) {
@@ -78,94 +79,93 @@ export function CleanupWizard({ options, onChange }: CleanupWizardProps) {
     onChange({ ...options, [key]: val });
 
   return (
-    <div className="space-y-6">
-      {/* Numbers */}
-      <div className="rounded-xl border border-white/[0.06] bg-white/[0.02] p-4">
-        <SectionLabel>Numbers</SectionLabel>
-        <Label className="mb-2.5 block text-sm text-zinc-300">
-          How should numbers appear in the narration?
-        </Label>
+    <div className="space-y-4">
+      <Section title="Numbers">
+        <SectionLabel>How should numbers appear in narration?</SectionLabel>
         <RadioGroup<NumberMode>
           name="numbers"
           value={options.numbers}
           onChange={(v) => set("numbers", v)}
           options={[
-            { value: "words", label: "Expand to words" },
+            { value: "expand",  label: "Expand to words" },
             { value: "literal", label: "Keep literal" },
-            { value: "raw", label: "Raw" },
+            { value: "raw",     label: "Raw (no change)" },
           ]}
         />
-      </div>
+        <p className="mt-2 text-xs text-zinc-600">
+          Expand: "$50,000" → "fifty thousand dollars" · Literal: keeps the numeral
+        </p>
+      </Section>
 
-      {/* Bullets */}
-      <div className="rounded-xl border border-white/[0.06] bg-white/[0.02] p-4">
-        <SectionLabel>Bullet Lists</SectionLabel>
-        <Label className="mb-2.5 block text-sm text-zinc-300">
-          How should bullet / unordered lists be handled?
-        </Label>
+      <Section title="Bullet Lists">
+        <SectionLabel>How should bullet / unordered lists be handled?</SectionLabel>
         <RadioGroup<BulletMode>
           name="bullets"
           value={options.bullets}
           onChange={(v) => set("bullets", v)}
           options={[
-            { value: "prose", label: "Convert to prose" },
+            { value: "prose",    label: "Convert to prose" },
             { value: "numbered", label: "Numbered list" },
-            { value: "skip", label: "Skip" },
+            { value: "skip",     label: "Skip entirely" },
           ]}
         />
-      </div>
+      </Section>
 
-      {/* Headings */}
-      <div className="rounded-xl border border-white/[0.06] bg-white/[0.02] p-4">
-        <SectionLabel>Chapter Headings</SectionLabel>
-        <Label className="mb-2.5 block text-sm text-zinc-300">
-          Should headings be announced aloud?
-        </Label>
+      <Section title="Headings">
+        <SectionLabel>Should sub-headings be announced aloud?</SectionLabel>
         <RadioGroup<HeadingMode>
           name="headings"
           value={options.headings}
           onChange={(v) => set("headings", v)}
           options={[
             { value: "announce", label: "Announce heading" },
-            { value: "skip", label: "Skip silently" },
+            { value: "skip",     label: "Skip silently" },
           ]}
         />
-      </div>
+      </Section>
 
-      {/* Tables */}
-      <div className="rounded-xl border border-white/[0.06] bg-white/[0.02] p-4">
-        <SectionLabel>Tables</SectionLabel>
-        <Label className="mb-2.5 block text-sm text-zinc-300">
-          How should tables be narrated?
-        </Label>
+      <Section title="Tables">
+        <SectionLabel>How should tables be narrated?</SectionLabel>
         <RadioGroup<TableMode>
           name="tables"
           value={options.tables}
           onChange={(v) => set("tables", v)}
           options={[
-            { value: "announce", label: "Announce & read rows" },
-            { value: "skip", label: "Skip with placeholder" },
+            { value: "announce_read", label: "Announce & read rows (default)" },
+            { value: "placeholder",   label: "Skip with placeholder" },
           ]}
         />
-      </div>
+        <p className="mt-2 text-xs text-zinc-600">
+          Announce: "The following table has N columns: …" then each row as prose
+        </p>
+      </Section>
 
-      {/* URLs */}
-      <div className="rounded-xl border border-white/[0.06] bg-white/[0.02] p-4">
-        <SectionLabel>URLs & Links</SectionLabel>
-        <Label className="mb-2.5 block text-sm text-zinc-300">
-          How should web links appear in the audio?
-        </Label>
+      <Section title="URLs & Links">
+        <SectionLabel>How should web links appear in the audio?</SectionLabel>
         <RadioGroup<UrlMode>
           name="urls"
           value={options.urls}
           onChange={(v) => set("urls", v)}
           options={[
-            { value: "remove", label: "Remove" },
-            { value: "placeholder", label: "Replace with placeholder" },
-            { value: "keep", label: "Keep as-is" },
+            { value: "remove",      label: "Remove" },
+            { value: "placeholder", label: "Replace with [link]" },
+            { value: "keep",        label: "Keep as-is" },
           ]}
         />
-      </div>
+      </Section>
+
+      <Section title="Worksheets & Fill-ins">
+        <SectionLabel>How should worksheet fill-in lines (___) be handled?</SectionLabel>
+        <RadioGroup<WorksheetMode>
+          name="worksheets"
+          value={options.worksheets}
+          onChange={(v) => set("worksheets", v)}
+          options={[
+            { value: "placeholder", label: "Replace with placeholder" },
+            { value: "skip",        label: "Skip entirely" },
+          ]}
+        />
+      </Section>
     </div>
   );
 }

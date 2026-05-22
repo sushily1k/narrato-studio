@@ -16,8 +16,8 @@ const geistMono = Geist_Mono({
 });
 
 export const metadata: Metadata = {
-  title: "Chatterbox Studio",
-  description: "Local-first audiobook production platform for Apple Silicon Macs",
+  title: "Narrato Studio",
+  description: "Local-first voice-cloning audiobook studio",
 };
 
 export default function RootLayout({

@@ -662,8 +662,13 @@ def _apply_cleanup(chapters: list[dict[str, Any]], opts: CleanupOptions) -> list
                 text = text.replace(_DEFAULT_PLACEHOLDER, opts.table_custom_text.strip())
             cleaned.append({**ch, "text": text, "warnings": mc_warnings})
         return cleaned
-    except (ImportError, Exception):
-        pass
+    except Exception as exc:
+        # Don't silently degrade — surface why the real engine was skipped.
+        print(
+            f"[narrato] WARNING: ManuscriptCleaner unavailable "
+            f"({type(exc).__name__}: {exc}); falling back to inline cleanup.",
+            flush=True,
+        )
 
     # Inline fallback cleanup
     cleaned = []

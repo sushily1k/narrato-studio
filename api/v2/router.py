@@ -279,8 +279,10 @@ class RepairRegenRequest(BaseModel):
 
 class ExportRequest(BaseModel):
     chapter_ids: list[str] | None = None
-    format:      str = "wav"
+    format:      str = "wav"          # wav | mp3 | acx | m4b
     output_name: str = "audiobook"
+    title:       str | None = None    # used for m4b metadata
+    author:      str | None = None    # used for m4b metadata
 
 
 class VoicePreviewRequest(BaseModel):
@@ -1554,10 +1556,102 @@ async def repair_regen(
 
 
 # ---------------------------------------------------------------------------
-# Export
+# Export — including ACX-compliant mastering and chapterised M4B
 # ---------------------------------------------------------------------------
 
-@router.post("/export", summary="Merge chapters into WAV or MP3")
+ACX_SR = 44100                 # ACX requires 44.1 kHz
+ACX_TARGET_RMS_DB = -21.0      # ACX window is -23 to -18 dB RMS; aim mid-range
+ACX_PEAK_CEILING_DB = -3.0     # ACX requires peaks <= -3 dB
+ACX_HEAD_SILENCE_S = 0.5       # room tone at head/tail (passes the noise-floor check)
+ACX_TAIL_SILENCE_S = 1.0
+
+
+def _resample_mono(audio: np.ndarray, sr: int, target_sr: int) -> np.ndarray:
+    if sr == target_sr:
+        return audio.astype(np.float32)
+    import torchaudio.functional as AF
+    out = AF.resample(torch.tensor(audio).unsqueeze(0), sr, target_sr)
+    return out.squeeze(0).numpy().astype(np.float32)
+
+
+def _master_for_acx(audio: np.ndarray, sr: int, add_room_tone: bool = True) -> np.ndarray:
+    """Resample to 44.1 kHz, normalise RMS into the ACX window, cap peaks at
+    -3 dB, and pad with room tone. Returns mono float32 at 44.1 kHz."""
+    audio = _resample_mono(audio.astype(np.float32), sr, ACX_SR)
+    # Normalise RMS into the ACX window.
+    rms = float(np.sqrt(np.mean(audio ** 2)) + 1e-12)
+    if rms > 1e-9:
+        audio = audio * ((10 ** (ACX_TARGET_RMS_DB / 20)) / rms)
+    # Limit peaks to the ceiling by clipping rather than scaling the whole signal,
+    # so the RMS stays in range even on high-crest content (clipping rare peaks
+    # barely moves RMS; global scaling would push it below the -23 dB floor).
+    ceiling = 10 ** (ACX_PEAK_CEILING_DB / 20)
+    audio = np.clip(audio, -ceiling, ceiling).astype(np.float32)
+    if add_room_tone:
+        head = np.zeros(int(ACX_SR * ACX_HEAD_SILENCE_S), dtype=np.float32)
+        tail = np.zeros(int(ACX_SR * ACX_TAIL_SILENCE_S), dtype=np.float32)
+        audio = np.concatenate([head, audio, tail])
+    return audio
+
+
+def _encode_mp3_cbr(audio: np.ndarray, sr: int, bitrate: str = "192k") -> bytes:
+    from pydub import AudioSegment
+    wav_buf = io.BytesIO()
+    sf.write(wav_buf, audio, sr, format="WAV")
+    wav_buf.seek(0)
+    out = io.BytesIO()
+    AudioSegment.from_wav(wav_buf).export(out, format="mp3", bitrate=bitrate)
+    return out.getvalue()
+
+
+def _build_m4b(chapter_segments: list[tuple[str, np.ndarray]], sr: int, title: str, author: str) -> bytes:
+    """Concatenate mastered chapter segments into a chapterised .m4b (AAC) with
+    chapter markers + metadata, via ffmpeg."""
+    import shutil
+    import subprocess
+
+    parts: list[np.ndarray] = []
+    meta: list[tuple[int, int, str]] = []  # (start_ms, end_ms, title)
+    cursor = 0
+    for ch_title, seg in chapter_segments:
+        start_ms = int(cursor / sr * 1000)
+        parts.append(seg)
+        cursor += len(seg)
+        meta.append((start_ms, int(cursor / sr * 1000), ch_title))
+    combined = np.concatenate(parts) if parts else np.zeros(1, dtype=np.float32)
+
+    tmp_wav  = Path(tempfile.mktemp(suffix=".wav"))
+    tmp_meta = Path(tempfile.mktemp(suffix=".txt"))
+    tmp_out  = Path(tempfile.mktemp(suffix=".m4b"))
+    try:
+        sf.write(str(tmp_wav), combined, sr, format="WAV")
+
+        def esc(s: str) -> str:
+            for a, b in (("\\", "\\\\"), ("=", "\\="), (";", "\\;"), ("#", "\\#"), ("\n", " ")):
+                s = s.replace(a, b)
+            return s
+
+        lines = [";FFMETADATA1", f"title={esc(title)}", f"artist={esc(author)}",
+                 f"album={esc(title)}", "genre=Audiobook"]
+        for start_ms, end_ms, ch_title in meta:
+            lines += ["[CHAPTER]", "TIMEBASE=1/1000", f"START={start_ms}",
+                      f"END={end_ms}", f"title={esc(ch_title)}"]
+        tmp_meta.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+        ffmpeg = shutil.which("ffmpeg") or "/opt/homebrew/bin/ffmpeg"
+        cmd = [ffmpeg, "-y", "-i", str(tmp_wav), "-i", str(tmp_meta),
+               "-map_metadata", "1", "-map", "0:a",
+               "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", str(tmp_out)]
+        proc = subprocess.run(cmd, capture_output=True)
+        if proc.returncode != 0 or not tmp_out.exists():
+            raise HTTPException(500, detail=f"M4B encode failed: {proc.stderr.decode('utf-8', 'replace')[-400:]}")
+        return tmp_out.read_bytes()
+    finally:
+        for p in (tmp_wav, tmp_meta, tmp_out):
+            p.unlink(missing_ok=True)
+
+
+@router.post("/export", summary="Export chapters as WAV, MP3, ACX zip, or chapterised M4B")
 async def export_audiobook(req: ExportRequest, user: User = Depends(get_current_user)) -> Response:
     if req.chapter_ids is None:
         selected = [
@@ -1579,44 +1673,75 @@ async def export_audiobook(req: ExportRequest, user: User = Depends(get_current_
 
     import torchaudio
 
-    waveforms: list[np.ndarray] = []
-    sr_ref: int | None = None
-
+    # Load each chapter to mono float32 at its native sample rate.
+    loaded: list[tuple[dict, np.ndarray, int]] = []
     for ch in selected:
         wav_path = Path(ch["output_wav"])
         if not wav_path.exists():
             raise HTTPException(422, detail=f"WAV missing for chapter '{ch['title']}'.")
         wf, sr = torchaudio.load(str(wav_path))
-        audio = wf.mean(dim=0).numpy().astype(np.float32)
-        if sr_ref is None:
-            sr_ref = sr
-        elif sr != sr_ref:
+        loaded.append((ch, wf.mean(dim=0).numpy().astype(np.float32), sr))
+
+    if not loaded:
+        raise HTTPException(500, detail="Failed to load any chapter audio.")
+
+    fmt = req.format.lower()
+    book_title  = (req.title or _project.get("title") or req.output_name or "Audiobook").strip()
+    book_author = (req.author or "").strip() or "Narrato"
+
+    # ── ACX: per-chapter, mastered 192 kbps CBR MP3s in a zip ──────────────────
+    if fmt == "acx":
+        import zipfile
+        try:
+            zbuf = io.BytesIO()
+            with zipfile.ZipFile(zbuf, "w", zipfile.ZIP_DEFLATED) as zf:
+                for ch, audio, sr in loaded:
+                    mastered = _master_for_acx(audio, sr)
+                    idx  = ch.get("index", 0)
+                    slug = ch.get("slug") or ch["id"]
+                    zf.writestr(f"{idx:02d}_{slug}.mp3", _encode_mp3_cbr(mastered, ACX_SR, "192k"))
+                zf.writestr(
+                    "ACX_README.txt",
+                    "Per-chapter MP3s mastered to ACX spec: 44.1 kHz, 192 kbps CBR,\n"
+                    "RMS within -23 to -18 dB, peaks <= -3 dB, room tone head/tail.\n"
+                    "Upload one file per chapter at acx.com.\n",
+                )
+            return Response(
+                content=zbuf.getvalue(), media_type="application/zip",
+                headers={"Content-Disposition": f'attachment; filename="{req.output_name}_ACX.zip"'},
+            )
+        except ImportError:
+            raise HTTPException(503, detail="pydub + ffmpeg are required for ACX export.")
+
+    # ── M4B: single chapterised AAC audiobook ──────────────────────────────────
+    if fmt == "m4b":
+        segments = [(ch["title"], _master_for_acx(audio, sr)) for ch, audio, sr in loaded]
+        data = _build_m4b(segments, ACX_SR, book_title, book_author)
+        return Response(
+            content=data, media_type="audio/mp4",
+            headers={"Content-Disposition": f'attachment; filename="{req.output_name}.m4b"'},
+        )
+
+    # ── WAV / MP3: merged, unmastered (legacy behaviour) ───────────────────────
+    sr_ref = loaded[0][2]
+    waveforms: list[np.ndarray] = []
+    for ch, audio, sr in loaded:
+        if sr != sr_ref:
             import torchaudio.functional as F_audio
             audio = F_audio.resample(torch.tensor(audio).unsqueeze(0), sr, sr_ref).squeeze(0).numpy()
         waveforms.append(audio)
         waveforms.append(np.zeros(int(sr_ref * 2.0), dtype=np.float32))
-
-    if not waveforms or sr_ref is None:
-        raise HTTPException(500, detail="Failed to load any chapter audio.")
-
-    waveforms.pop()  # remove trailing gap
+    waveforms.pop()  # drop trailing gap
     combined = np.concatenate(waveforms)
 
-    fmt = req.format.lower()
     if fmt == "mp3":
         try:
-            from pydub import AudioSegment
-            wav_buf = io.BytesIO()
-            sf.write(wav_buf, combined, sr_ref, format="WAV")
-            wav_buf.seek(0)
-            mp3_buf = io.BytesIO()
-            AudioSegment.from_wav(wav_buf).export(mp3_buf, format="mp3", bitrate="192k")
             return Response(
-                content=mp3_buf.getvalue(), media_type="audio/mpeg",
+                content=_encode_mp3_cbr(combined, sr_ref, "192k"), media_type="audio/mpeg",
                 headers={"Content-Disposition": f'attachment; filename="{req.output_name}.mp3"'},
             )
         except ImportError:
-            fmt = "wav"
+            pass  # fall through to WAV
 
     buf = io.BytesIO()
     sf.write(buf, combined, sr_ref, format="WAV")

@@ -146,8 +146,12 @@ export interface RepairRegenRequest {
   seed?: number;
 }
 
+export type ExportFormat = "wav" | "mp3" | "acx" | "m4b";
+
 export interface ExportRequest {
   chapter_ids?: string[];
-  format?: "wav" | "mp3";
+  format?: ExportFormat;
   output_name?: string;
+  title?: string;
+  author?: string;
 }

@@ -87,11 +87,11 @@ def split_into_chunks(text: str, max_chars: int = 230) -> list[str]:
 
 
 def resolve_voice_path(voice_name: str, voices_dir: Path) -> Path | None:
-    for ext in (".wav", ".mp3", ".m4a", ".flac"):
+    for ext in (".wav", ".mp3", ".m4a", ".flac", ".webm", ".ogg"):
         candidate = voices_dir / f"{voice_name}{ext}"
         if candidate.exists():
             return candidate
-    for ext in (".wav", ".mp3", ".m4a", ".flac"):
+    for ext in (".wav", ".mp3", ".m4a", ".flac", ".webm", ".ogg"):
         candidate = voices_dir / voice_name / f"reference{ext}"
         if candidate.exists():
             return candidate
@@ -176,14 +176,18 @@ app.mount("/files", StaticFiles(directory=str(output_dir)), name="files")
 @app.on_event("startup")
 async def startup_event():
     global MODEL
+    from api.v2.router import set_server_state, register_model
+
+    # Wire voices_dir immediately so list/upload/delete work before model loads
+    set_server_state(None, settings.voices_dir, DEVICE)
+
     from chatterbox.tts_turbo import ChatterboxTurboTTS
-
-    print(f"[narrato] Loading TTS model on {DEVICE}…", flush=True)
+    print(f"[narrato] Loading Chatterbox Turbo on {DEVICE}…", flush=True)
     MODEL = ChatterboxTurboTTS.from_pretrained(DEVICE)
-    print(f"[narrato] Model ready. Voices dir: {settings.voices_dir.resolve()}", flush=True)
+    print(f"[narrato] Turbo ready. Voices dir: {settings.voices_dir.resolve()}", flush=True)
 
-    from api.v2.router import set_server_state
     set_server_state(MODEL, settings.voices_dir, DEVICE)
+    register_model("turbo", MODEL)
 
     voices = list(settings.voices_dir.glob("*")) if settings.voices_dir.exists() else []
     if voices:
@@ -191,10 +195,44 @@ async def startup_event():
     else:
         print(f"[narrato] WARNING: No voices found in {settings.voices_dir.resolve()}", flush=True)
 
+    # Load standard and multilingual models in a background thread so they're
+    # ready without blocking the server. Each is only loaded if downloaded.
+    import asyncio, concurrent.futures
+    _executor = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="model-loader")
+
+    async def _load_extra_models():
+        loop = asyncio.get_event_loop()
+        from api.v2.router import _check_model_downloaded
+
+        if _check_model_downloaded("standard"):
+            print("[narrato] Loading Chatterbox standard model…", flush=True)
+            try:
+                from chatterbox.tts import ChatterboxTTS
+                std = await loop.run_in_executor(_executor, ChatterboxTTS.from_pretrained, DEVICE)
+                register_model("standard", std)
+                print("[narrato] Standard model ready.", flush=True)
+            except Exception as e:
+                print(f"[narrato] Standard model load failed: {e}", flush=True)
+
+        if _check_model_downloaded("multilingual"):
+            print("[narrato] Loading Chatterbox Multilingual model…", flush=True)
+            try:
+                from chatterbox.mtl_tts import ChatterboxMultilingualTTS
+                mtl = await loop.run_in_executor(_executor, ChatterboxMultilingualTTS.from_pretrained, DEVICE)
+                register_model("multilingual", mtl)
+                print("[narrato] Multilingual model ready (23 languages).", flush=True)
+            except Exception as e:
+                print(f"[narrato] Multilingual model load failed: {e}", flush=True)
+
+    asyncio.create_task(_load_extra_models())
+
 
 # ── Mount v2 router ───────────────────────────────────────────────────────────
 from api.v2.router import router as v2_router  # noqa: E402  # type: ignore[import]
 app.include_router(v2_router)
+
+from api.v2.translate import router as translate_router  # noqa: E402
+app.include_router(translate_router)
 
 
 # ── OpenAI-compatible v1 endpoint (for OpenClaw etc.) ────────────────────────

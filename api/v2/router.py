@@ -30,7 +30,6 @@ from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
 from api.core.auth import User, get_current_user
-from api.core.queue import InMemoryQueue, JobStatus as QStatus
 from api.core.settings import settings
 from api.core.storage import LocalStorage
 
@@ -51,15 +50,76 @@ _project: dict[str, Any] = {
 
 _PROJECT_FILE = Path(".narrato_project.json")
 
-# Storage and queue abstractions (v1: local file system + in-memory)
-# Swap LocalStorage → S3Storage and InMemoryQueue → RedisQueue for v2 cloud.
+# Storage abstraction (v1: local file system). Swap LocalStorage → S3Storage for
+# v2 cloud. Job state is held in the _jobs dict below (single source of truth);
+# the JobQueue abstraction in api/core/queue.py is reserved for the v2 Redis swap.
 _storage = LocalStorage(settings.output_dir)
-_queue = InMemoryQueue()
 
 # Injected from api/main.py startup
 _MODEL = None
 _VOICES_DIR: Path = Path("voices")
 _DEVICE: str = "cpu"
+_LOADED_MODELS: dict[str, Any] = {}  # model_id → loaded model instance
+
+# ---------------------------------------------------------------------------
+# Model registry — describes all available Chatterbox model variants
+# ---------------------------------------------------------------------------
+
+MODEL_REGISTRY: dict[str, dict[str, Any]] = {
+    "turbo": {
+        "id": "turbo",
+        "name": "Chatterbox Turbo",
+        "description": "Fastest — English only. Best for long-form audiobooks.",
+        "repo_id": "ResembleAI/chatterbox-turbo",
+        "multilingual": False,
+        "languages": {"en": "English"},
+        "key_files": ["t3_turbo_v1.safetensors", "s3gen.safetensors", "ve.safetensors"],
+    },
+    "standard": {
+        "id": "standard",
+        "name": "Chatterbox",
+        "description": "Higher quality — English only. Slower than Turbo.",
+        "repo_id": "ResembleAI/chatterbox",
+        "multilingual": False,
+        "languages": {"en": "English"},
+        "key_files": ["t3_cfg.safetensors", "s3gen.safetensors", "ve.safetensors"],
+    },
+    "multilingual": {
+        "id": "multilingual",
+        "name": "Chatterbox Multilingual",
+        "description": "23 languages with native voice cloning. Requires download.",
+        "repo_id": "ResembleAI/chatterbox",
+        "multilingual": True,
+        "languages": {
+            "ar": "Arabic", "da": "Danish", "de": "German", "el": "Greek",
+            "en": "English", "es": "Spanish", "fi": "Finnish", "fr": "French",
+            "he": "Hebrew", "hi": "Hindi", "it": "Italian", "ja": "Japanese",
+            "ko": "Korean", "ms": "Malay", "nl": "Dutch", "no": "Norwegian",
+            "pl": "Polish", "pt": "Portuguese", "ru": "Russian", "sv": "Swedish",
+            "sw": "Swahili", "tr": "Turkish", "zh": "Chinese",
+        },
+        "key_files": ["t3_mtl23ls_v2.safetensors", "s3gen.pt", "ve.pt", "grapheme_mtl_merged_expanded_v1.json"],
+    },
+}
+
+
+def _check_model_downloaded(model_id: str) -> bool:
+    """Check if all key files for a model exist in the HF cache."""
+    from huggingface_hub.constants import HF_HUB_CACHE
+    spec = MODEL_REGISTRY.get(model_id)
+    if not spec:
+        return False
+    repo_slug = spec["repo_id"].replace("/", "--")
+    cache_root = Path(HF_HUB_CACHE) / f"models--{repo_slug}"
+    if not cache_root.exists():
+        return False
+    snapshots = cache_root / "snapshots"
+    if not snapshots.exists():
+        return False
+    for snapshot in snapshots.iterdir():
+        if all((snapshot / f).exists() for f in spec["key_files"]):
+            return True
+    return False
 
 
 def set_server_state(model, voices_dir: Path, device: str = "cpu") -> None:
@@ -67,6 +127,23 @@ def set_server_state(model, voices_dir: Path, device: str = "cpu") -> None:
     _MODEL = model
     _VOICES_DIR = voices_dir
     _DEVICE = device
+    if model is not None and "turbo" not in _LOADED_MODELS:
+        _LOADED_MODELS["turbo"] = model
+
+
+def register_model(model_id: str, model: Any) -> None:
+    """Register a loaded model instance."""
+    _LOADED_MODELS[model_id] = model
+    global _MODEL
+    if _MODEL is None:
+        _MODEL = model
+
+
+def _get_voices_dir() -> Path:
+    """Returns voices_dir without requiring the TTS model to be loaded."""
+    import sys
+    main = sys.modules.get("__main__")
+    return getattr(main, "VOICES_DIR", _VOICES_DIR)
 
 
 def _get_model_and_voices_dir():
@@ -81,6 +158,32 @@ def _get_model_and_voices_dir():
     return _MODEL, _VOICES_DIR
 
 
+def _get_model_for_id(model_id: str) -> Any:
+    """Return loaded model for model_id. Loads from cache if needed."""
+    if model_id in _LOADED_MODELS and _LOADED_MODELS[model_id] is not None:
+        return _LOADED_MODELS[model_id]
+    if not _check_model_downloaded(model_id):
+        raise HTTPException(
+            503,
+            detail=f"Model '{model_id}' is not downloaded. Use POST /v2/models/{model_id}/download first.",
+        )
+    # Load on demand
+    device = _DEVICE or "cpu"
+    if model_id == "turbo":
+        from chatterbox.tts_turbo import ChatterboxTurboTTS
+        m = ChatterboxTurboTTS.from_pretrained(device)
+    elif model_id == "standard":
+        from chatterbox.tts import ChatterboxTTS
+        m = ChatterboxTTS.from_pretrained(device)
+    elif model_id == "multilingual":
+        from chatterbox.mtl_tts import ChatterboxMultilingualTTS
+        m = ChatterboxMultilingualTTS.from_pretrained(device)
+    else:
+        raise HTTPException(404, detail=f"Unknown model_id '{model_id}'.")
+    _LOADED_MODELS[model_id] = m
+    return m
+
+
 # ---------------------------------------------------------------------------
 # Pydantic models
 # ---------------------------------------------------------------------------
@@ -92,19 +195,27 @@ class CleanupOptions(BaseModel):
     tables:     str = Field("announce_read", description="announce_read | placeholder")
     urls:       str = Field("remove",        description="remove | placeholder | keep")
     worksheets: str = Field("placeholder",   description="placeholder | skip")
+    # Custom spoken text used when the above modes are set to "placeholder"
+    url_custom_text:       str | None = Field(None, description="Spoken text that replaces URLs when urls=placeholder")
+    table_custom_text:     str | None = Field(None, description="Spoken text that replaces tables when tables=placeholder")
+    worksheet_custom_text: str | None = Field(None, description="Spoken text that replaces fill-in lines when worksheets=placeholder")
 
 
 class ChapterOut(BaseModel):
-    id:                str
-    index:             int
-    title:             str
-    slug:              str
-    text:              str
-    word_count:        int
-    estimated_minutes: float
-    status:            str
-    warnings:          list[str]
-    output_url:        str | None = None
+    id:                 str
+    index:              int
+    title:              str
+    slug:               str
+    text:               str
+    word_count:         int
+    estimated_minutes:  float
+    status:             str
+    warnings:           list[str]
+    output_url:         str | None = None
+    translation_status: str | None = None
+    translated_text:    str | None = None
+    source_language:    str | None = None
+    target_language:    str | None = None
 
 
 class ChapterUpdateRequest(BaseModel):
@@ -119,6 +230,8 @@ class GenerateJobRequest(BaseModel):
     sent_silence: float = 0.40
     para_silence: float = 1.50
     seed:         int   = 42
+    model_id:     str   = "turbo"
+    language_id:  str   = "en"
 
 
 class JobStatusOut(BaseModel):
@@ -165,11 +278,17 @@ class ExportRequest(BaseModel):
     output_name: str = "audiobook"
 
 
+class VoicePreviewRequest(BaseModel):
+    text:        str  = "Hello! This is a preview of this voice."
+    model_id:    str  = "turbo"
+    language_id: str  = "en"
+
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
 
-VOICE_EXTENSIONS = (".wav", ".mp3", ".m4a", ".flac")
+VOICE_EXTENSIONS = (".wav", ".mp3", ".m4a", ".flac", ".webm", ".ogg")
 WPM = 150
 
 
@@ -201,13 +320,49 @@ def _make_chapter_out(rec: dict[str, Any]) -> ChapterOut:
         status=rec["status"],
         warnings=rec.get("warnings", []),
         output_url=rec.get("output_url"),
+        translation_status=rec.get("translation_status"),
+        translated_text=rec.get("translated_text"),
+        source_language=rec.get("source_language"),
+        target_language=rec.get("target_language"),
     )
 
 
 def _save_project() -> None:
+    """Persist project state atomically: write a temp file then replace, so a
+    crash mid-write can never corrupt the existing project file."""
     try:
         data = {"project": _project, "chapters": list(_chapters.values())}
-        _PROJECT_FILE.write_text(json.dumps(data, indent=2, default=str), encoding="utf-8")
+        tmp = _PROJECT_FILE.with_name(_PROJECT_FILE.name + ".tmp")
+        tmp.write_text(json.dumps(data, indent=2, default=str), encoding="utf-8")
+        tmp.replace(_PROJECT_FILE)
+    except Exception as exc:
+        print(f"[narrato] WARNING: failed to save project state: {exc}", flush=True)
+
+
+def _save_original_scripts(chapters: list[dict]) -> None:
+    """Write each chapter's cleaned text to output/scripts/original/{slug}.txt."""
+    try:
+        scripts_dir = settings.output_dir / "scripts" / "original"
+        scripts_dir.mkdir(parents=True, exist_ok=True)
+        for ch in chapters:
+            slug = ch.get("slug") or ch["id"]
+            idx  = ch.get("index", 0)
+            path = scripts_dir / f"{idx:02d}_{slug}.txt"
+            path.write_text(f"{ch['title']}\n\n{ch['text']}", encoding="utf-8")
+    except Exception:
+        pass
+
+
+def _save_translated_script(ch: dict) -> None:
+    """Write a single chapter's translated text to output/scripts/translated/{slug}.{lang}.txt."""
+    try:
+        lang = ch.get("target_language", "xx")
+        scripts_dir = settings.output_dir / "scripts" / "translated" / lang
+        scripts_dir.mkdir(parents=True, exist_ok=True)
+        slug = ch.get("slug") or ch["id"]
+        idx  = ch.get("index", 0)
+        path = scripts_dir / f"{idx:02d}_{slug}.txt"
+        path.write_text(f"{ch['title']}\n\n{ch['translated_text']}", encoding="utf-8")
     except Exception:
         pass
 
@@ -242,11 +397,29 @@ def _resolve_voice(voice_name: str, voices_dir: Path) -> Path | None:
 def _ensure_wav_path(audio_path: Path) -> Path:
     if audio_path.suffix.lower() == ".wav":
         return audio_path
+    import shutil
+    import subprocess
     import torchaudio
-    waveform, sr = torchaudio.load(str(audio_path))
-    tmp = Path(tempfile.mktemp(suffix=".wav"))
-    torchaudio.save(str(tmp), waveform, sr)
-    return tmp
+    try:
+        waveform, sr = torchaudio.load(str(audio_path))
+        tmp = Path(tempfile.mktemp(suffix=".wav"))
+        torchaudio.save(str(tmp), waveform, sr)
+        return tmp
+    except Exception:
+        # Fallback: use ffmpeg for formats torchaudio can't handle (webm, ogg)
+        ffmpeg = shutil.which("ffmpeg") or "/opt/homebrew/bin/ffmpeg"
+        tmp = Path(tempfile.mktemp(suffix=".wav"))
+        result = subprocess.run(
+            [ffmpeg, "-y", "-i", str(audio_path), "-ar", "22050", "-ac", "1", str(tmp)],
+            capture_output=True,
+        )
+        if result.returncode != 0 or not tmp.exists():
+            raise HTTPException(
+                422,
+                detail=f"Cannot convert '{audio_path.name}' to WAV. "
+                       "Use WAV, MP3, or FLAC format for best compatibility.",
+            )
+        return tmp
 
 
 def _split_chunks_with_para(text: str, max_chars: int = 230) -> list[tuple[str, bool]]:
@@ -300,9 +473,20 @@ def _generate_wav_for_text(
     chunk_size: int = 230,
     sent_silence: float = 0.40,
     para_silence: float = 1.50,
+    model_id: str = "turbo",
+    language_id: str = "en",
 ) -> tuple[np.ndarray, int]:
-    model, voices_dir = _get_model_and_voices_dir()
+    is_multilingual = model_id == "multilingual"
 
+    if is_multilingual:
+        model = _get_model_for_id("multilingual")
+    else:
+        if model_id in _LOADED_MODELS and _LOADED_MODELS[model_id] is not None:
+            model = _LOADED_MODELS[model_id]
+        else:
+            model, _ = _get_model_and_voices_dir()
+
+    voices_dir = _get_voices_dir()
     voice_path = _resolve_voice(voice, voices_dir)
     if voice_path is None:
         voice_path = _resolve_voice("default", voices_dir)
@@ -315,7 +499,10 @@ def _generate_wav_for_text(
         torch.manual_seed(seed)
         np.random.seed(seed)
 
-    model.prepare_conditionals(str(ref_wav), norm_loudness=True)
+    if is_multilingual:
+        model.prepare_conditionals(str(ref_wav))
+    else:
+        model.prepare_conditionals(str(ref_wav), norm_loudness=True)
 
     chunks = _split_chunks_with_para(text, max_chars=chunk_size)
     if not chunks:
@@ -326,16 +513,26 @@ def _generate_wav_for_text(
     segments: list[np.ndarray] = []
 
     for i, (chunk, is_para_end) in enumerate(chunks):
-        wav = model.generate(
-            chunk,
-            audio_prompt_path=None,
-            temperature=temperature,
-            min_p=0.0,
-            top_p=0.95,
-            top_k=1000,
-            repetition_penalty=1.2,
-            norm_loudness=True,
-        )
+        if is_multilingual:
+            wav = model.generate(
+                chunk,
+                language_id=language_id,
+                temperature=temperature,
+                repetition_penalty=1.2,
+                min_p=0.05,
+                top_p=1.0,
+            )
+        else:
+            wav = model.generate(
+                chunk,
+                audio_prompt_path=None,
+                temperature=temperature,
+                min_p=0.0,
+                top_p=0.95,
+                top_k=1000,
+                repetition_penalty=1.2,
+                norm_loudness=True,
+            )
         segments.append(wav.squeeze(0).numpy().astype(np.float32))
         del wav
         if i < len(chunks) - 1:
@@ -408,7 +605,13 @@ def _apply_cleanup(chapters: list[dict[str, Any]], opts: CleanupOptions) -> list
     # Prefer ManuscriptCleaner if available, fall back to inline transforms
     try:
         from chatterbox.manuscript import ManuscriptCleaner, Chapter as MCChapter
-        cleaner = ManuscriptCleaner(
+        # Use table/worksheet custom text as the shared custom_placeholder
+        _table_ws_custom = (
+            (opts.table_custom_text or "").strip()
+            or (opts.worksheet_custom_text or "").strip()
+            or None
+        )
+        cleaner_kwargs: dict = dict(
             numbers=opts.numbers,
             bullets=opts.bullets,
             headings=opts.headings,
@@ -416,11 +619,24 @@ def _apply_cleanup(chapters: list[dict[str, Any]], opts: CleanupOptions) -> list
             urls=opts.urls,
             worksheets=opts.worksheets,
         )
+        if _table_ws_custom:
+            cleaner_kwargs["custom_placeholder"] = _table_ws_custom
+        cleaner = ManuscriptCleaner(**cleaner_kwargs)
         cleaned = []
         for ch in chapters:
             mc_chapters = cleaner.clean_text(ch["text"])
             text = "\n\n".join(c.text for c in mc_chapters) if mc_chapters else ch["text"]
-            cleaned.append({**ch, "text": text})
+            mc_warnings: list[str] = []
+            for c in mc_chapters:
+                mc_warnings.extend(c.source_warnings)
+            # Post-substitute URL placeholder with custom text if provided
+            if opts.urls == "placeholder" and opts.url_custom_text and opts.url_custom_text.strip():
+                text = text.replace("[link]", opts.url_custom_text.strip())
+            # Post-substitute table placeholder if table and worksheet have different custom texts
+            if opts.tables == "placeholder" and opts.table_custom_text and opts.table_custom_text.strip() and _table_ws_custom != opts.table_custom_text.strip():
+                from chatterbox.manuscript import _DEFAULT_PLACEHOLDER
+                text = text.replace(_DEFAULT_PLACEHOLDER, opts.table_custom_text.strip())
+            cleaned.append({**ch, "text": text, "warnings": mc_warnings})
         return cleaned
     except (ImportError, Exception):
         pass
@@ -435,8 +651,9 @@ def _apply_cleanup(chapters: list[dict[str, Any]], opts: CleanupOptions) -> list
             text = re.sub(r"https?://\S+", "", text)
             text = re.sub(r"\bwww\.\S+", "", text)
         elif opts.urls == "placeholder":
-            text = re.sub(r"https?://\S+", "[link]", text)
-            text = re.sub(r"\bwww\.\S+", "[link]", text)
+            _url_sub = opts.url_custom_text.strip() if opts.url_custom_text and opts.url_custom_text.strip() else "[link]"
+            text = re.sub(r"https?://\S+", _url_sub, text)
+            text = re.sub(r"\bwww\.\S+", _url_sub, text)
 
         text = re.sub(r"\*{3}(.+?)\*{3}", r"\1", text)
         text = re.sub(r"\*{2}(.+?)\*{2}", r"\1", text)
@@ -483,10 +700,18 @@ def _apply_cleanup(chapters: list[dict[str, Any]], opts: CleanupOptions) -> list
                         if cells:
                             rows.append(", ".join(cells))
                     return ("Table: " + "; ".join(rows) + ".") if rows else ""
-                return "[Table — refer to the print or digital edition.]"
+                _tbl_sub = opts.table_custom_text.strip() if opts.table_custom_text and opts.table_custom_text.strip() else "Please refer to the print or digital edition for this table."
+                return _tbl_sub
             return re.sub(r"(?m)(?:^\|.+\|\s*\n)+", replace_table, m_text)
 
         text = _handle_tables(text)
+
+        # Worksheet fill-in lines (sequences of 4+ underscores)
+        if opts.worksheets == "placeholder":
+            _ws_sub = opts.worksheet_custom_text.strip() if opts.worksheet_custom_text and opts.worksheet_custom_text.strip() else "please fill in the blank"
+            text = re.sub(r"_{4,}", _ws_sub, text)
+        elif opts.worksheets == "skip":
+            text = re.sub(r"_{4,}", "", text)
 
         text = text.replace(" — ", ", ").replace("—", ", ")
         text = text.replace(" – ", ", ").replace("–", ", ")
@@ -501,16 +726,80 @@ def _apply_cleanup(chapters: list[dict[str, Any]], opts: CleanupOptions) -> list
     return cleaned
 
 
+# ---------------------------------------------------------------------------
+# Models
+# ---------------------------------------------------------------------------
+
+@router.get("/models", summary="List available TTS models and their download status")
+async def list_models(user: User = Depends(get_current_user)) -> list[dict[str, Any]]:
+    result = []
+    for mid, spec in MODEL_REGISTRY.items():
+        downloaded = _check_model_downloaded(mid)
+        loaded = mid in _LOADED_MODELS and _LOADED_MODELS[mid] is not None
+        result.append({
+            "id": mid,
+            "name": spec["name"],
+            "description": spec["description"],
+            "multilingual": spec["multilingual"],
+            "languages": spec["languages"],
+            "downloaded": downloaded,
+            "loaded": loaded,
+        })
+    return result
+
+
+@router.post("/models/{model_id}/download", summary="Download a model from HuggingFace Hub")
+async def download_model(
+    model_id: str,
+    background_tasks: BackgroundTasks,
+    user: User = Depends(get_current_user),
+) -> dict[str, str]:
+    if model_id not in MODEL_REGISTRY:
+        raise HTTPException(404, detail=f"Unknown model_id '{model_id}'. Options: {list(MODEL_REGISTRY)}")
+    if _check_model_downloaded(model_id):
+        return {"status": "already_downloaded", "model_id": model_id}
+
+    def _do_download():
+        spec = MODEL_REGISTRY[model_id]
+        from huggingface_hub import snapshot_download
+        snapshot_download(
+            repo_id=spec["repo_id"],
+            repo_type="model",
+            allow_patterns=spec["key_files"] + ["conds.pt"],
+            token=None,
+        )
+
+    background_tasks.add_task(_do_download)
+    return {"status": "downloading", "model_id": model_id}
+
+
+@router.post("/models/{model_id}/load", summary="Load a downloaded model into memory")
+async def load_model(
+    model_id: str,
+    user: User = Depends(get_current_user),
+) -> dict[str, str]:
+    if model_id not in MODEL_REGISTRY:
+        raise HTTPException(404, detail=f"Unknown model_id '{model_id}'.")
+    if not _check_model_downloaded(model_id):
+        raise HTTPException(503, detail=f"Model '{model_id}' not downloaded yet.")
+    # Load in a thread so we don't block the event loop
+    import asyncio
+    loop = asyncio.get_event_loop()
+    await loop.run_in_executor(None, _get_model_for_id, model_id)
+    return {"status": "loaded", "model_id": model_id}
+
+
 @router.post("/ingest", summary="Upload manuscript — return raw chapter list")
 async def ingest_raw(
     file: UploadFile = File(...),
     user: User = Depends(get_current_user),
 ) -> dict[str, Any]:
-    global _chapters, _project
+    global _project
     content = (await file.read()).decode("utf-8", errors="replace")
     filename = file.filename or "manuscript.txt"
     chapters = _parse_manuscript_raw(content, filename)
-    _chapters = {ch["id"]: ch for ch in chapters}
+    _chapters.clear()
+    _chapters.update({ch["id"]: ch for ch in chapters})
     _project = {
         "title": Path(filename).stem,
         "source_file": filename,
@@ -518,6 +807,7 @@ async def ingest_raw(
         "output_dir": "",
     }
     _save_project()
+    _save_original_scripts(chapters)
     return {
         "chapter_count": len(chapters),
         "chapters": [_make_chapter_out(ch).model_dump() for ch in chapters],
@@ -530,7 +820,7 @@ async def ingest_clean(
     options: str        = Form("{}"),
     user:    User       = Depends(get_current_user),
 ) -> dict[str, Any]:
-    global _chapters, _project
+    global _project
     content = (await file.read()).decode("utf-8", errors="replace")
     filename = file.filename or "manuscript.txt"
     try:
@@ -540,7 +830,8 @@ async def ingest_clean(
 
     raw = _parse_manuscript_raw(content, filename)
     cleaned = _apply_cleanup(raw, opts)
-    _chapters = {ch["id"]: ch for ch in cleaned}
+    _chapters.clear()
+    _chapters.update({ch["id"]: ch for ch in cleaned})
     _project = {
         "title": Path(filename).stem,
         "source_file": filename,
@@ -548,6 +839,7 @@ async def ingest_clean(
         "output_dir": "",
     }
     _save_project()
+    _save_original_scripts(cleaned)
     return {
         "chapter_count": len(cleaned),
         "chapters": [_make_chapter_out(ch).model_dump() for ch in cleaned],
@@ -573,12 +865,15 @@ async def ingest_preview(
     for ch in cleaned:
         wc = _word_count(ch["text"])
         previews.append({
-            "id":            ch["id"],
-            "index":         ch["index"],
-            "title":         ch["title"],
-            "preview":       ch["text"][:500],
-            "word_count":    wc,
-            "estimated_min": _estimate_minutes(wc),
+            "id":               ch["id"],
+            "index":            ch["index"],
+            "title":            ch["title"],
+            "slug":             ch.get("slug", ch["id"]),
+            "text":             ch["text"],
+            "word_count":       wc,
+            "estimated_minutes": _estimate_minutes(wc),
+            "status":           "pending",
+            "warnings":         ch.get("warnings", []),
         })
     return {"chapter_count": len(previews), "previews": previews}
 
@@ -662,16 +957,22 @@ async def approve_all_chapters(user: User = Depends(get_current_user)) -> dict[s
 async def _run_generation_job(job_id: str, req: GenerateJobRequest) -> None:
     job = _jobs[job_id]
     job["status"] = "running"
-    _queue.update(job_id, status=QStatus.RUNNING)
+
+    is_multilingual = req.model_id == "multilingual"
 
     try:
-        model, voices_dir = _get_model_and_voices_dir()
+        if is_multilingual:
+            model = _get_model_for_id("multilingual")
+        elif req.model_id in _LOADED_MODELS and _LOADED_MODELS[req.model_id] is not None:
+            model = _LOADED_MODELS[req.model_id]
+        else:
+            model, _ = _get_model_and_voices_dir()
     except HTTPException as exc:
         job["status"] = "failed"
         job["errors"].append(exc.detail)
-        _queue.update(job_id, status=QStatus.FAILED, error=exc.detail)
         return
 
+    voices_dir = _get_voices_dir()
     voice_path = _resolve_voice(req.voice, voices_dir)
     if voice_path is None:
         voice_path = _resolve_voice("default", voices_dir)
@@ -687,7 +988,10 @@ async def _run_generation_job(job_id: str, req: GenerateJobRequest) -> None:
         np.random.seed(req.seed)
 
     try:
-        model.prepare_conditionals(str(ref_wav), norm_loudness=True)
+        if is_multilingual:
+            model.prepare_conditionals(str(ref_wav))
+        else:
+            model.prepare_conditionals(str(ref_wav), norm_loudness=True)
     except Exception as exc:
         job["status"] = "failed"
         job["errors"].append(f"Voice prep failed: {exc}")
@@ -708,7 +1012,20 @@ async def _run_generation_job(job_id: str, req: GenerateJobRequest) -> None:
         _save_project()
         job["current_chapter"] = ch["title"]
 
-        chunks = _split_chunks_with_para(ch["text"], max_chars=req.chunk_size)
+        # Use translated text when the requested language matches the translation target.
+        # This is what makes multilingual TTS actually read the target language.
+        if (
+            req.language_id
+            and req.language_id != "en"
+            and ch.get("translation_status") == "done"
+            and ch.get("translated_text")
+            and ch.get("target_language") == req.language_id
+        ):
+            text_for_tts = ch["translated_text"]
+        else:
+            text_for_tts = ch["text"]
+
+        chunks = _split_chunks_with_para(text_for_tts, max_chars=req.chunk_size)
         job["total_chunks"] = len(chunks)
         job["current_chunk"] = 0
 
@@ -735,16 +1052,26 @@ async def _run_generation_job(job_id: str, req: GenerateJobRequest) -> None:
 
             ct0 = time.time()
             try:
-                wav = model.generate(
-                    chunk_text,
-                    audio_prompt_path=None,
-                    temperature=req.temperature,
-                    min_p=0.0,
-                    top_p=0.95,
-                    top_k=1000,
-                    repetition_penalty=1.2,
-                    norm_loudness=True,
-                )
+                if is_multilingual:
+                    wav = model.generate(
+                        chunk_text,
+                        language_id=req.language_id,
+                        temperature=req.temperature,
+                        repetition_penalty=1.2,
+                        min_p=0.05,
+                        top_p=1.0,
+                    )
+                else:
+                    wav = model.generate(
+                        chunk_text,
+                        audio_prompt_path=None,
+                        temperature=req.temperature,
+                        min_p=0.0,
+                        top_p=0.95,
+                        top_k=1000,
+                        repetition_penalty=1.2,
+                        norm_loudness=True,
+                    )
                 segments.append(wav.squeeze(0).numpy().astype(np.float32))
                 del wav
                 if i < len(chunks) - 1:
@@ -779,7 +1106,6 @@ async def _run_generation_job(job_id: str, req: GenerateJobRequest) -> None:
 
     if job["status"] != "cancelled":
         job["status"] = "done"
-        _queue.update(job_id, status=QStatus.DONE)
     job["current_chapter"] = None
     job["current_chunk"] = None
     job["eta_seconds"] = None
@@ -806,9 +1132,7 @@ async def start_generation(
     if missing:
         raise HTTPException(404, detail=f"Unknown chapter IDs: {missing}")
 
-    # Register with queue abstraction (swappable to Redis in v2)
-    q_job = _queue.enqueue("generate", {"chapter_ids": chapter_ids, "request": req.model_dump()})
-    job_id = q_job.id
+    job_id = str(uuid.uuid4())
 
     job: dict[str, Any] = {
         "job_id":             job_id,
@@ -863,7 +1187,6 @@ async def cancel_job(
     if j["status"] not in ("queued", "running"):
         raise HTTPException(409, detail=f"Job is already '{j['status']}'.")
     j["status"] = "cancelled"
-    _queue.cancel(job_id)
     return {"job_id": job_id, "status": "cancelled"}
 
 
@@ -886,7 +1209,7 @@ async def delete_job(
 
 @router.get("/voices", summary="List available voices")
 async def list_voices(user: User = Depends(get_current_user)) -> list[dict[str, Any]]:
-    _, voices_dir = _get_model_and_voices_dir()
+    voices_dir = _get_voices_dir()
     voices = []
     if not voices_dir.exists():
         return voices
@@ -912,22 +1235,40 @@ async def upload_voice(
     name: str = Form(""),
     user: User = Depends(get_current_user),
 ) -> dict[str, str]:
-    _, voices_dir = _get_model_and_voices_dir()
+    import shutil
+    import subprocess
+    voices_dir = _get_voices_dir()
     voices_dir.mkdir(parents=True, exist_ok=True)
     filename = file.filename or "voice.wav"
     suffix = Path(filename).suffix.lower()
     if suffix not in VOICE_EXTENSIONS:
         raise HTTPException(400, detail=f"Unsupported format '{suffix}'. Use: {VOICE_EXTENSIONS}")
     voice_name = re.sub(r"[^\w-]", "_", (name.strip() or Path(filename).stem))
-    dest = voices_dir / f"{voice_name}{suffix}"
     data = await file.read()
+
+    # webm/ogg from MediaRecorder — convert to wav at upload time so torchaudio can always load it
+    if suffix in (".webm", ".ogg"):
+        tmp_in = Path(tempfile.mktemp(suffix=suffix))
+        tmp_in.write_bytes(data)
+        dest = voices_dir / f"{voice_name}.wav"
+        ffmpeg = shutil.which("ffmpeg") or "/opt/homebrew/bin/ffmpeg"
+        result = subprocess.run(
+            [ffmpeg, "-y", "-i", str(tmp_in), "-ar", "22050", "-ac", "1", str(dest)],
+            capture_output=True,
+        )
+        tmp_in.unlink(missing_ok=True)
+        if result.returncode != 0 or not dest.exists():
+            raise HTTPException(422, detail="Failed to convert recording to WAV. Please try again.")
+        return {"name": voice_name, "file": dest.name, "size_bytes": dest.stat().st_size}
+
+    dest = voices_dir / f"{voice_name}{suffix}"
     dest.write_bytes(data)
     return {"name": voice_name, "file": dest.name, "size_bytes": len(data)}
 
 
 @router.delete("/voices/{voice_name}", summary="Remove a voice")
 async def delete_voice(voice_name: str, user: User = Depends(get_current_user)) -> dict[str, str]:
-    _, voices_dir = _get_model_and_voices_dir()
+    voices_dir = _get_voices_dir()
     deleted: list[str] = []
     for ext in VOICE_EXTENSIONS:
         path = voices_dir / f"{voice_name}{ext}"
@@ -943,13 +1284,85 @@ async def delete_voice(voice_name: str, user: User = Depends(get_current_user)) 
     return {"name": voice_name, "deleted": ", ".join(deleted)}
 
 
-@router.post("/voices/{voice_name}/preview", summary="Generate short voice preview clip")
-async def voice_preview(voice_name: str, user: User = Depends(get_current_user)) -> Response:
-    audio, sr = _generate_wav_for_text(
-        text="Hello! This is a preview of this voice.",
-        voice=voice_name, temperature=0.8, seed=42,
+# ---------------------------------------------------------------------------
+# Voice preview — async job system so the event loop stays free
+# ---------------------------------------------------------------------------
+
+_preview_jobs: dict[str, dict[str, Any]] = {}
+
+
+async def _run_preview_job(
+    job_id: str,
+    voice_name: str,
+    text: str,
+    model_id: str,
+    language_id: str,
+) -> None:
+    job = _preview_jobs.get(job_id)
+    if not job:
+        return
+    try:
+        loop = asyncio.get_running_loop()
+        audio, sr = await loop.run_in_executor(
+            None,
+            lambda: _generate_wav_for_text(
+                text=text,
+                voice=voice_name,
+                temperature=0.8,
+                seed=42,
+                model_id=model_id,
+                language_id=language_id,
+            ),
+        )
+        job["wav_bytes"] = _wav_bytes(audio, sr)
+        job["status"] = "done"
+    except Exception as exc:
+        job["status"] = "failed"
+        job["error"] = str(exc)
+
+
+@router.post("/voices/{voice_name}/preview", summary="Start async voice preview job")
+async def voice_preview(
+    voice_name: str,
+    req: VoicePreviewRequest = VoicePreviewRequest(),
+    background_tasks: BackgroundTasks = BackgroundTasks(),
+    user: User = Depends(get_current_user),
+) -> dict[str, Any]:
+    job_id = str(uuid.uuid4())
+    _preview_jobs[job_id] = {
+        "status": "running",
+        "wav_bytes": None,
+        "error": None,
+        "started_at": time.time(),
+    }
+    background_tasks.add_task(
+        _run_preview_job, job_id, voice_name, req.text, req.model_id, req.language_id
     )
-    return Response(content=_wav_bytes(audio, sr), media_type="audio/wav")
+    return {"job_id": job_id, "status": "running"}
+
+
+@router.get("/voices/{voice_name}/preview/{job_id}", summary="Poll voice preview job")
+async def poll_preview_job(
+    voice_name: str,
+    job_id: str,
+    user: User = Depends(get_current_user),
+) -> Response:
+    from fastapi.responses import JSONResponse
+    if job_id not in _preview_jobs:
+        raise HTTPException(404, detail=f"Preview job '{job_id}' not found.")
+    job = _preview_jobs[job_id]
+    if job["status"] == "done" and job.get("wav_bytes"):
+        wav = job["wav_bytes"]
+        del _preview_jobs[job_id]
+        return Response(content=wav, media_type="audio/wav")
+    if job["status"] == "failed":
+        err = job.get("error", "Preview generation failed")
+        del _preview_jobs[job_id]
+        raise HTTPException(500, detail=err)
+    return JSONResponse({
+        "status": "running",
+        "elapsed": time.time() - job["started_at"],
+    })
 
 
 # ---------------------------------------------------------------------------

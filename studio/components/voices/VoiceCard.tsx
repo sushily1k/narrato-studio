@@ -1,7 +1,7 @@
 "use client";
 
-import { useRef, useState } from "react";
-import { Mic, Play, Square, Trash2 } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { Loader, Mic, Play, Square, Trash2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { api } from "@/lib/api";
 import type { Voice } from "@/lib/types";
@@ -12,37 +12,71 @@ interface VoiceCardProps {
 }
 
 export function VoiceCard({ voice, onDeleted }: VoiceCardProps) {
-  const [previewing, setPreviewing] = useState(false);
+  const [jobId, setJobId] = useState<string | null>(null);
+  const [jobUrl, setJobUrl] = useState<string | null>(null);
+  const [generating, setGenerating] = useState(false);
+  const [playing, setPlaying] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
 
+  // Poll while a job is running
+  useEffect(() => {
+    if (!jobId || !generating) return;
+    let alive = true;
+    (async () => {
+      while (alive) {
+        await new Promise<void>((r) => setTimeout(r, 1500));
+        if (!alive) break;
+        try {
+          const res = await api.voices.pollPreview(voice.name, jobId);
+          if (!alive) break;
+          if (res.done) {
+            const url = URL.createObjectURL(res.blob);
+            setJobUrl(url);
+            setGenerating(false);
+            // Attempt autoplay; if blocked, ▶ Play button becomes visible
+            const audio = new Audio(url);
+            audioRef.current = audio;
+            audio.onended = () => setPlaying(false);
+            audio.play()
+              .then(() => setPlaying(true))
+              .catch(() => {});
+            return;
+          }
+        } catch (e) {
+          if (!alive) break;
+          setGenerating(false);
+          setError(e instanceof Error ? e.message : "Preview failed");
+          return;
+        }
+      }
+    })();
+    return () => { alive = false; };
+  }, [jobId]); // eslint-disable-line react-hooks/exhaustive-deps
+
   async function handlePreview() {
-    if (previewing) {
+    if (playing) {
       audioRef.current?.pause();
-      audioRef.current = null;
-      setPreviewing(false);
+      setPlaying(false);
       return;
     }
-    try {
-      setError(null);
-      setPreviewing(true);
-      const blob = await api.voices.preview(voice.name);
-      const url = URL.createObjectURL(blob);
-      const audio = new Audio(url);
+    if (jobUrl) {
+      // Audio ready — play via direct user gesture
+      const audio = new Audio(jobUrl);
       audioRef.current = audio;
-      audio.onended = () => {
-        setPreviewing(false);
-        URL.revokeObjectURL(url);
-      };
-      audio.onerror = () => {
-        setPreviewing(false);
-        setError("Preview failed");
-        URL.revokeObjectURL(url);
-      };
-      audio.play();
+      audio.onended = () => setPlaying(false);
+      audio.play().catch(() => {});
+      setPlaying(true);
+      return;
+    }
+    if (generating) return;
+    setError(null);
+    try {
+      const { job_id } = await api.voices.previewStart(voice.name);
+      setJobId(job_id);
+      setGenerating(true);
     } catch {
-      setPreviewing(false);
       setError("Preview failed");
     }
   }
@@ -77,10 +111,15 @@ export function VoiceCard({ voice, onDeleted }: VoiceCardProps) {
         variant="ghost"
         size="sm"
         onClick={handlePreview}
+        disabled={generating && !jobUrl}
         className="h-8 w-8 p-0 text-zinc-400 hover:text-zinc-200"
-        title={previewing ? "Stop" : "Preview voice"}
+        title={playing ? "Stop" : jobUrl ? "Play" : generating ? "Generating…" : "Preview voice"}
       >
-        {previewing ? <Square className="h-3.5 w-3.5" /> : <Play className="h-3.5 w-3.5" />}
+        {playing
+          ? <Square className="h-3.5 w-3.5" />
+          : generating
+            ? <Loader className="h-3.5 w-3.5 animate-spin" />
+            : <Play className="h-3.5 w-3.5" />}
       </Button>
 
       <Button

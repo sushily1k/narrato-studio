@@ -2,9 +2,11 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "@/lib/api";
+import { projectStore } from "@/lib/store";
 import type { Chapter, GenerateRequest, JobStatusResponse, Voice } from "@/lib/types";
 import { VoiceSelector } from "@/components/generate/VoiceSelector";
 import { GenerationSettings } from "@/components/generate/GenerationSettings";
+import { ModelSelector } from "@/components/generate/ModelSelector";
 import { ProgressCard } from "@/components/generate/ProgressCard";
 import { ChapterQueue } from "@/components/generate/ChapterQueue";
 import { Separator } from "@/components/ui/separator";
@@ -21,65 +23,85 @@ export default function GeneratePage() {
     chunk_size: 230,
     sent_silence: 0.4,
     para_silence: 1.5,
+    model_id: "turbo",
+    language_id: "en",
   });
   const [job, setJob] = useState<JobStatusResponse | null>(null);
   const [generating, setGenerating] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
-  const jobIdRef = useRef<string | null>(null);
+  const [translationBanner, setTranslationBanner] = useState<string | null>(null);
+  const lastCompletedRef = useRef<number>(-1);
 
-  // Load chapters and voices on mount
+  const refreshChapters = useCallback(() => {
+    api.chapters.list().then((ch) => { setChapters(ch); projectStore.setChapters(ch); }).catch(() => {});
+  }, []);
+
+  // Load chapters + voices on mount; reconnect to an in-flight job if one exists.
   useEffect(() => {
-    api.chapters.list().then(setChapters).catch(() => {});
+    api.chapters.list().then((ch) => {
+      setChapters(ch);
+      // Auto-select the multilingual model if a translation was run.
+      const translated = ch.find((c) => c.target_language);
+      if (translated?.target_language) {
+        const lang = translated.target_language;
+        setSettings((s) => ({ ...s, model_id: "multilingual", language_id: lang }));
+        setTranslationBanner(lang.toUpperCase());
+      }
+    }).catch(() => {});
     api.voices.list().then((vs) => {
       setVoices(vs);
       if (vs.length > 0) setSelectedVoice(vs[0].name);
     }).catch(() => {});
-  }, []);
 
-  // Stop polling when unmounted
-  useEffect(() => {
-    return () => {
-      if (pollRef.current) clearInterval(pollRef.current);
-    };
-  }, []);
-
-  const stopPolling = useCallback(() => {
-    if (pollRef.current) {
-      clearInterval(pollRef.current);
-      pollRef.current = null;
+    // A generation may still be running from a previous visit — pick it back up.
+    const activeId = projectStore.getSnapshot().activeJobId;
+    if (activeId) {
+      api.generate.status(activeId)
+        .then((status) => {
+          setJob(status);
+          lastCompletedRef.current = status.completed_chapters;
+          if (status.status === "queued" || status.status === "running") {
+            setGenerating(true);
+          } else {
+            projectStore.setActiveJob(null);
+          }
+        })
+        .catch(() => projectStore.setActiveJob(null));
     }
   }, []);
 
-  const refreshChapters = useCallback(() => {
-    api.chapters.list().then(setChapters).catch(() => {});
-  }, []);
-
-  const startPolling = useCallback(
-    (jobId: string) => {
-      jobIdRef.current = jobId;
-      pollRef.current = setInterval(async () => {
-        try {
-          const status = await api.generate.status(jobId);
-          setJob(status);
+  // Declarative polling: runs only while the current job is active, and cleans
+  // up automatically on unmount or when the job reaches a terminal state.
+  useEffect(() => {
+    if (!job) return;
+    if (job.status !== "queued" && job.status !== "running") return;
+    const jobId = job.job_id;
+    const id = setInterval(async () => {
+      try {
+        const status = await api.generate.status(jobId);
+        setJob(status);
+        const terminal =
+          status.status === "done" || status.status === "failed" || status.status === "cancelled";
+        // Only re-fetch the (heavy) chapter list when progress actually changed.
+        if (status.completed_chapters !== lastCompletedRef.current || terminal) {
+          lastCompletedRef.current = status.completed_chapters;
           refreshChapters();
-          if (status.status === "done" || status.status === "failed" || status.status === "cancelled") {
-            stopPolling();
-            setGenerating(false);
-          }
-        } catch {
-          stopPolling();
-          setGenerating(false);
         }
-      }, POLL_INTERVAL_MS);
-    },
-    [refreshChapters, stopPolling]
-  );
+        if (terminal) {
+          setGenerating(false);
+          projectStore.setActiveJob(null);
+        }
+      } catch {
+        setGenerating(false);
+      }
+    }, POLL_INTERVAL_MS);
+    return () => clearInterval(id);
+  }, [job, refreshChapters]);
 
   async function handleGenerate() {
     setError(null);
     setGenerating(true);
-    stopPolling();
+    lastCompletedRef.current = -1;
     try {
       const req: GenerateRequest = {
         voice: selectedVoice,
@@ -87,7 +109,7 @@ export default function GeneratePage() {
       };
       const status = await api.generate.start(req);
       setJob(status);
-      startPolling(status.job_id);
+      projectStore.setActiveJob(status.job_id);
     } catch (e) {
       setError(e instanceof Error ? e.message : "Failed to start generation");
       setGenerating(false);
@@ -95,18 +117,16 @@ export default function GeneratePage() {
   }
 
   async function handleCancel() {
-    if (!jobIdRef.current) return;
+    const jobId = job?.job_id;
+    if (!jobId) return;
     try {
-      await api.generate.cancel(jobIdRef.current);
+      await api.generate.cancel(jobId);
     } catch {
       // ignore — job may have already finished
     }
-    stopPolling();
     setGenerating(false);
-    // Refresh final state
-    if (jobIdRef.current) {
-      api.generate.status(jobIdRef.current).then(setJob).catch(() => {});
-    }
+    projectStore.setActiveJob(null);
+    api.generate.status(jobId).then(setJob).catch(() => {});
     refreshChapters();
   }
 
@@ -120,6 +140,19 @@ export default function GeneratePage() {
     <div className="flex h-full gap-0">
       {/* Left panel — settings */}
       <aside className="w-72 shrink-0 overflow-y-auto border-r border-zinc-800 p-5 flex flex-col gap-6">
+        <div>
+          <h2 className="mb-3 text-sm font-semibold text-zinc-200">Model</h2>
+          <ModelSelector
+            modelId={settings.model_id ?? "turbo"}
+            languageId={settings.language_id ?? "en"}
+            onModelChange={(id) => setSettings((s) => ({ ...s, model_id: id }))}
+            onLanguageChange={(id) => setSettings((s) => ({ ...s, language_id: id }))}
+            disabled={!!isActive}
+          />
+        </div>
+
+        <Separator className="bg-zinc-800" />
+
         <div>
           <h2 className="mb-4 text-sm font-semibold text-zinc-200">Voice</h2>
           <VoiceSelector
@@ -154,6 +187,15 @@ export default function GeneratePage() {
             {approvedCount} approved chapter{approvedCount !== 1 ? "s" : ""} ready
           </p>
         </div>
+
+        {translationBanner && (
+          <div className="rounded-md border border-indigo-500/30 bg-indigo-500/10 px-4 py-3 text-sm text-indigo-300 flex items-center gap-2">
+            <span>ℹ</span>
+            <span>
+              Translation detected ({translationBanner}) — using Chatterbox Multilingual automatically
+            </span>
+          </div>
+        )}
 
         {error && (
           <div className="rounded-md border border-red-500/30 bg-red-500/10 px-4 py-3 text-sm text-red-400">

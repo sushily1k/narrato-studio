@@ -371,6 +371,55 @@ def _expand_ratio(match: re.Match) -> str:
     return f"{_int_to_words(int(a))}-{_int_to_words(int(b))}"
 
 
+# ── Years, decades, and ranges (context-aware) ────────────────────────────────
+
+_DECADE_TENS = {
+    0: "hundreds", 10: "tens", 20: "twenties", 30: "thirties", 40: "forties",
+    50: "fifties", 60: "sixties", 70: "seventies", 80: "eighties", 90: "nineties",
+}
+
+
+def _expand_decade(match: re.Match) -> str:
+    """'1980s' → 'nineteen eighties'; \"'90s\" → 'nineteen nineties'; '2000s' → 'two thousands'."""
+    raw = match.group(1)
+    full = int("19" + raw) if len(raw) == 2 else int(raw)
+    base = (full // 10) * 10
+    within = base % 100
+    century = base // 100
+    if within == 0:
+        if base % 1000 == 0:
+            return f"{_int_to_words(base // 1000)} thousands"
+        return f"{_int_to_words(century)} hundreds"
+    return f"{_int_to_words(century)} {_DECADE_TENS.get(within, _int_to_words(within) + 's')}"
+
+
+def _expand_year_in_context(match: re.Match) -> str:
+    """'in 2026' → 'in twenty twenty-six' (keeps the leading preposition)."""
+    return f"{match.group(1)} {_year_to_words(match.group(2))}"
+
+
+def _expand_year_range(match: re.Match) -> str:
+    """'1990-2000' → 'nineteen ninety to two thousand'."""
+    return f"{_year_to_words(match.group(1))} to {_year_to_words(match.group(2))}"
+
+
+def _expand_money_range(match: re.Match) -> str:
+    """'$10-$20' / '$10-20' → 'ten to twenty dollars'."""
+    a = _int_to_words(int(match.group(1).replace(",", "")))
+    b = _int_to_words(int(match.group(2).replace(",", "")))
+    return f"{a} to {b} dollars"
+
+
+def _expand_percent_range(match: re.Match) -> str:
+    """'10-20%' → 'ten to twenty percent'."""
+    return f"{_decimal_to_words(match.group(1))} to {_decimal_to_words(match.group(2))} percent"
+
+
+def _expand_int_range(match: re.Match) -> str:
+    """'10-20' → 'ten to twenty'."""
+    return f"{_int_to_words(int(match.group(1)))} to {_int_to_words(int(match.group(2)))}"
+
+
 def _expand_phone(match: re.Match) -> str:
     """Speak a phone number as individual digits with comma breaks."""
     digits = re.sub(r"\D", "", match.group(0))
@@ -420,6 +469,40 @@ def expand_numbers(text: str) -> str:
     # downstream TTS engine pronounces the single letter.
     text = re.sub(r"\b(Q[1-4])\s+(\d{4})\b", _expand_quarter_year, text)
 
+    # Decades: "1980s" → "nineteen eighties"; "'90s" → "nineteen nineties".
+    text = re.sub(r"\b(1\d{3}|20\d{2})s\b", _expand_decade, text)
+    text = re.sub(r"'(\d0)s\b", _expand_decade, text)
+
+    # Year ranges: "1990-2000" → "nineteen ninety to two thousand". Must run
+    # before the single-year rule so the leading year isn't consumed first.
+    text = re.sub(
+        r"\b(1[5-9]\d{2}|20\d{2})\s*[-–—]\s*(1[5-9]\d{2}|20\d{2})\b",
+        _expand_year_range,
+        text,
+    )
+
+    # Years in date context: "in 2026", "by 1999", "since 2008" → spoken year.
+    text = re.sub(
+        r"\b(in|by|since|until|from|around|before|after|during|circa|between)\s+(1[5-9]\d{2}|20\d{2})\b",
+        _expand_year_in_context,
+        text,
+        flags=re.IGNORECASE,
+    )
+
+    # Money ranges: "$10-$20" / "$10-20" → "ten to twenty dollars" (before plain money).
+    text = re.sub(
+        r"\$(\d{1,3}(?:,\d{3})*)\s*[-–—]\s*\$?(\d{1,3}(?:,\d{3})*)\b",
+        _expand_money_range,
+        text,
+    )
+
+    # Percent ranges: "10-20%" → "ten to twenty percent" (before plain percent).
+    text = re.sub(
+        r"(\d+(?:\.\d+)?)\s*[-–—]\s*(\d+(?:\.\d+)?)\s*%",
+        _expand_percent_range,
+        text,
+    )
+
     # Phone numbers — handle xxx-xxxx, xxx-xxx-xxxx, and 1-xxx-xxx-xxxx forms.
     text = re.sub(
         r"\b(?:\+?1[-.\s]?)?(?:\(?\d{3}\)?[-.\s]?)?\d{3}[-.\s]\d{4}\b",
@@ -462,6 +545,10 @@ def expand_numbers(text: str) -> str:
         _expand_ratio,
         text,
     )
+
+    # General numeric ranges: "10-20" → "ten to twenty" (after currency/percent
+    # so it only catches bare integer ranges, not "$10-20" or "10-20%").
+    text = re.sub(r"\b(\d{1,3})\s*[-–]\s*(\d{1,3})\b", _expand_int_range, text)
 
     # Ordinals with suffix: "1st", "2nd", "3rd", "4th"
     text = NUMERIC_SUFFIX_RE.sub(_expand_ordinal_suffix, text)
@@ -527,6 +614,46 @@ def _normalise_typography(text: str) -> str:
     text = text.replace("“", '"').replace("”", '"')
     text = text.replace("‘", "'").replace("’", "'")
     text = text.replace("…", "...")
+    return text
+
+
+# ── Abbreviation / acronym expansion ──────────────────────────────────────────
+
+# (pattern, replacement) applied in order. Each pattern consumes the
+# abbreviation's internal period so the TTS engine can't mistake it for a
+# sentence boundary. High-precision only — ambiguous all-caps acronyms are left
+# to the pronunciation lexicon rather than guessed at here.
+_ABBREVIATION_RULES: List[Tuple[re.Pattern, str]] = [
+    # Honorifics / names — always precede a proper noun, so the period is internal.
+    (re.compile(r"\bDr\.(?=\s)"),       "Doctor"),
+    (re.compile(r"\bMrs\.(?=\s)"),      "Missus"),
+    (re.compile(r"\bMr\.(?=\s)"),       "Mister"),
+    (re.compile(r"\bMs\.(?=\s)"),       "Miz"),
+    (re.compile(r"\bProf\.(?=\s)"),     "Professor"),
+    (re.compile(r"\bSt\.(?=\s+[A-Z])"), "Saint"),         # "St. John"
+    (re.compile(r"\bJr\."),             "Junior"),
+    (re.compile(r"\bSr\.(?=\s)"),       "Senior"),
+    # Latin / editorial.
+    (re.compile(r"\bi\.e\.,?"),         "that is,"),
+    (re.compile(r"\be\.g\.,?"),         "for example,"),
+    (re.compile(r"\bet al\."),          "and others"),
+    (re.compile(r"\betc\."),            "et cetera"),
+    (re.compile(r"\bvs\.?(?=\s)"),      "versus"),
+    (re.compile(r"\bNo\.(?=\s*\d)"),    "number"),         # "No. 5"
+    (re.compile(r"\bapprox\."),         "approximately"),
+    # Time / places — read as letters where that's clearest.
+    (re.compile(r"\ba\.m\."),           "A M"),
+    (re.compile(r"\bp\.m\."),           "P M"),
+    (re.compile(r"\bU\.S\.A\.?"),       "U S A"),
+    (re.compile(r"\bU\.K\.?"),          "United Kingdom"),
+    (re.compile(r"\bU\.S\.(?=\s)"),     "United States"),
+]
+
+
+def expand_abbreviations(text: str) -> str:
+    """Expand common abbreviations to their spoken forms."""
+    for pat, repl in _ABBREVIATION_RULES:
+        text = pat.sub(repl, text)
     return text
 
 
@@ -880,6 +1007,9 @@ class ManuscriptCleaner:
         """Run the cleaning state machine over a single chapter's body."""
         out: List[str] = []
         warnings: List[str] = []
+        # Review flags — counted here, summarised into `warnings` at the end so a
+        # human reviewing the Script Editor knows exactly where to look.
+        flags = {"long_para": 0, "big_table": 0, "worksheet": 0}
         para: List[str] = []
         bullets: List[str] = []
         checkboxes: List[str] = []
@@ -890,7 +1020,10 @@ class ManuscriptCleaner:
 
         def flush_para() -> None:
             if para:
-                out.append(" ".join(para))
+                joined = " ".join(para)
+                if len(joined) > 1200:
+                    flags["long_para"] += 1
+                out.append(joined)
                 para.clear()
 
         def flush_bullets() -> None:
@@ -924,6 +1057,9 @@ class ManuscriptCleaner:
             if self.tables == "placeholder":
                 out.append(self.custom_placeholder)
             else:
+                cols = len(table_rows[0]) if table_rows else 0
+                if cols > 6 or len(table_rows) > 12:
+                    flags["big_table"] += 1
                 spoken = self._render_table(table_rows)
                 out.extend(spoken)
             table_rows = []
@@ -974,6 +1110,7 @@ class ManuscriptCleaner:
                     flush_all()
                     out.append(self.custom_placeholder)
                     ws_noted = True
+                    flags["worksheet"] += 1
                 # Fall through and process this line normally.
 
             # Sub-headers inside body — silent paragraph break
@@ -1034,6 +1171,24 @@ class ManuscriptCleaner:
 
         flush_all()
         cleaned_out = [p for p in out if p.strip()]
+
+        # Leftover-markup detector — anything that should have been cleaned but
+        # slipped through is worth a human glance.
+        joined_all = "\n".join(cleaned_out)
+        if re.search(r"https?://|\|\s*\||(?m:^#{1,6}\s)|_{4,}|\*{2,}", joined_all):
+            warnings.append("Possible leftover formatting detected — review this chapter.")
+
+        if flags["long_para"]:
+            warnings.append(
+                f"{flags['long_para']} very long paragraph(s) — consider manual breaks for natural pacing."
+            )
+        if flags["big_table"]:
+            warnings.append(
+                f"{flags['big_table']} large table(s) read aloud as prose — review for clarity."
+            )
+        if flags["worksheet"]:
+            warnings.append("A worksheet/fill-in section was replaced with a placeholder.")
+
         return cleaned_out, warnings
 
     # ── Bullet emission ──────────────────────────────────────────────────
@@ -1103,6 +1258,7 @@ class ManuscriptCleaner:
         text = _strip_markdown(text)
         text = _normalise_typography(text)
         text = self._apply_url_policy(text)
+        text = expand_abbreviations(text)
         if self.numbers == "expand":
             text = expand_numbers(text)
         elif self.numbers == "literal":

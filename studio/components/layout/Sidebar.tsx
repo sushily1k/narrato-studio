@@ -3,128 +3,197 @@
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import {
-  BookOpen,
-  FileText,
-  Headphones,
-  Mic,
-  Download,
-  Wrench,
-  BookHeadphones,
+  LayoutDashboard, Upload, Edit3, AudioLines, Wrench,
+  Download, Mic, BookOpen, Settings, Lock, Check, Languages,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
+import { useEffect, useState } from "react";
 
-const stages = [
-  {
-    href: "/ingest",
-    label: "Ingest & Cleanup",
-    icon: FileText,
-    step: 1,
-  },
-  {
-    href: "/editor",
-    label: "Script Editor",
-    icon: BookOpen,
-    step: 2,
-  },
-  {
-    href: "/generate",
-    label: "Audiobook Studio",
-    icon: Headphones,
-    step: 3,
-  },
-  {
-    href: "/repair",
-    label: "Repair Studio",
-    icon: Wrench,
-    step: 4,
-  },
+const NAV = [
+  { section: "PROJECT",  id: "dashboard", href: "/",          label: "Dashboard",     icon: LayoutDashboard },
+  { section: "PIPELINE", id: "ingest",    href: "/ingest",    label: "Ingest",        icon: Upload,    n: 1 },
+  { section: "PIPELINE", id: "translate", href: "/translate", label: "Translate",     icon: Languages, n: 2 },
+  { section: "PIPELINE", id: "editor",    href: "/editor",    label: "Script Editor", icon: Edit3,     n: 3 },
+  { section: "PIPELINE", id: "generate",  href: "/generate",  label: "Generate",      icon: AudioLines,n: 4 },
+  { section: "PIPELINE", id: "repair",    href: "/repair",    label: "Repair Studio", icon: Wrench,    n: 5 },
+  { section: "PIPELINE", id: "export",    href: "/export",    label: "Export",        icon: Download,  n: 6 },
+  { section: "LIBRARY",  id: "voices",    href: "/voices",    label: "Voice Library", icon: Mic },
+  { section: "BOTTOM",   id: "docs",      href: "/docs",      label: "Help & Docs",   icon: BookOpen },
 ];
 
-const extras = [
-  { href: "/voices", label: "Voice Library", icon: Mic },
-  { href: "/export", label: "Export", icon: Download },
-];
+const SECTIONS = ["PROJECT", "PIPELINE", "LIBRARY"];
 
 export function Sidebar() {
   const pathname = usePathname();
+  const [apiOnline, setApiOnline] = useState(false);
+
+  useEffect(() => {
+    const check = () =>
+      fetch("http://localhost:8765/health", { signal: AbortSignal.timeout(2000) })
+        .then(() => setApiOnline(true))
+        .catch(() => setApiOnline(false));
+    check();
+    const id = setInterval(check, 10_000);
+    return () => clearInterval(id);
+  }, []);
+
+  const grouped = SECTIONS.reduce<Record<string, typeof NAV>>((acc, s) => {
+    acc[s] = NAV.filter((r) => r.section === s);
+    return acc;
+  }, {});
+  const bottom = NAV.filter((r) => r.section === "BOTTOM");
+
+  const isActive = (href: string) =>
+    href === "/" ? pathname === "/" : pathname.startsWith(href);
 
   return (
-    <aside className="flex h-screen w-60 shrink-0 flex-col border-r border-white/[0.06] bg-[#0f0f11]">
+    <aside
+      style={{
+        width: 240,
+        minWidth: 240,
+        height: "100vh",
+        background: "var(--n-surface)",
+        borderRight: "1px solid var(--n-border)",
+        display: "flex",
+        flexDirection: "column",
+        padding: "16px 12px 12px",
+      }}
+    >
       {/* Brand */}
-      <div className="flex h-14 items-center gap-2.5 border-b border-white/[0.06] px-4">
-        <BookHeadphones className="h-5 w-5 text-indigo-400" />
-        <span className="text-sm font-semibold tracking-tight text-white">
-          Narrato
-        </span>
+      <div style={{ display: "flex", alignItems: "center", gap: 10, padding: "6px 8px 18px" }}>
+        <div
+          style={{
+            width: 28, height: 28, borderRadius: 7,
+            background: "linear-gradient(135deg, #8e7df9 0%, #6c58f0 100%)",
+            display: "grid", placeItems: "center",
+            color: "white", fontWeight: 700, fontSize: 15,
+            boxShadow: "0 0 0 1px rgba(255,255,255,.06) inset, 0 6px 18px var(--n-primary-glow)",
+          }}
+        >
+          N
+        </div>
+        <span style={{ fontWeight: 600, fontSize: 15, letterSpacing: "-0.01em" }}>narrato</span>
       </div>
 
-      {/* Pipeline stages */}
-      <nav className="flex flex-col gap-0.5 p-3">
-        <p className="mb-1 px-2 text-[10px] font-semibold uppercase tracking-widest text-zinc-600">
-          Pipeline
-        </p>
-        {stages.map(({ href, label, icon: Icon, step }) => {
-          const active = pathname === href || pathname.startsWith(href + "/");
+      {/* Sections */}
+      {SECTIONS.map((sec) => (
+        <div key={sec}>
+          <div
+            style={{
+              color: "var(--n-tm)", fontSize: 11, fontWeight: 600,
+              letterSpacing: "0.08em", textTransform: "uppercase",
+              padding: "14px 10px 6px",
+            }}
+          >
+            {sec}
+          </div>
+          {grouped[sec].map((r) => {
+            const active = isActive(r.href);
+            const Icon = r.icon;
+            return (
+              <Link key={r.id} href={r.href} style={{ textDecoration: "none" }}>
+                <div
+                  className={cn("sb-item", active && "sb-item-active")}
+                  style={{
+                    display: "flex", alignItems: "center", gap: 10,
+                    padding: "7px 10px", fontSize: 13,
+                    color: active ? "var(--n-tp)" : "var(--n-ts)",
+                    borderRadius: 6, cursor: "pointer", position: "relative",
+                    background: active ? "var(--n-raised)" : "transparent",
+                    boxShadow: active ? "inset 2px 0 0 var(--n-primary)" : "none",
+                    transition: "background 120ms var(--n-ease), color 120ms var(--n-ease)",
+                  }}
+                >
+                  {r.n != null ? (
+                    <span
+                      style={{
+                        width: 18, height: 18, borderRadius: 4,
+                        background: active ? "var(--n-primary-glow)" : "#222229",
+                        color: active ? "var(--n-primary-2)" : "var(--n-tm)",
+                        display: "grid", placeItems: "center",
+                        fontSize: 11, fontWeight: 600,
+                        fontFamily: "var(--font-geist-mono), monospace",
+                        flexShrink: 0,
+                      }}
+                    >
+                      {r.n}
+                    </span>
+                  ) : (
+                    <Icon size={15} />
+                  )}
+                  <span>{r.label}</span>
+                </div>
+              </Link>
+            );
+          })}
+        </div>
+      ))}
+
+      {/* Bottom */}
+      <div style={{ marginTop: "auto", paddingTop: 10, borderTop: "1px solid var(--n-border-soft)" }}>
+        <Link href="/settings" style={{ textDecoration: "none" }}>
+          <div
+            style={{
+              display: "flex", alignItems: "center", gap: 10,
+              padding: "7px 10px", fontSize: 13, color: "var(--n-ts)",
+              borderRadius: 6, cursor: "pointer",
+              transition: "background 120ms var(--n-ease)",
+            }}
+          >
+            <Settings size={15} />
+            <span>Settings</span>
+          </div>
+        </Link>
+        {bottom.map((r) => {
+          const active = isActive(r.href);
+          const Icon = r.icon;
           return (
-            <Link
-              key={href}
-              href={href}
-              className={cn(
-                "group flex items-center gap-3 rounded-md px-2.5 py-2 text-sm transition-colors",
-                active
-                  ? "bg-indigo-500/15 text-indigo-300"
-                  : "text-zinc-400 hover:bg-white/[0.04] hover:text-zinc-200"
-              )}
-            >
-              <span
-                className={cn(
-                  "flex h-5 w-5 shrink-0 items-center justify-center rounded text-[10px] font-bold",
-                  active
-                    ? "bg-indigo-500 text-white"
-                    : "bg-zinc-800 text-zinc-500 group-hover:bg-zinc-700"
-                )}
+            <Link key={r.id} href={r.href} style={{ textDecoration: "none" }}>
+              <div
+                style={{
+                  display: "flex", alignItems: "center", gap: 10,
+                  padding: "7px 10px", fontSize: 13,
+                  color: active ? "var(--n-tp)" : "var(--n-ts)",
+                  borderRadius: 6, cursor: "pointer",
+                  background: active ? "var(--n-raised)" : "transparent",
+                  boxShadow: active ? "inset 2px 0 0 var(--n-primary)" : "none",
+                  transition: "background 120ms var(--n-ease)",
+                }}
               >
-                {step}
-              </span>
-              <Icon className="h-4 w-4 shrink-0" />
-              <span className="truncate">{label}</span>
+                <Icon size={15} />
+                <span>{r.label}</span>
+              </div>
             </Link>
           );
         })}
-      </nav>
 
-      <div className="mx-3 border-t border-white/[0.06]" />
-
-      {/* Extras */}
-      <nav className="flex flex-col gap-0.5 p-3">
-        <p className="mb-1 px-2 text-[10px] font-semibold uppercase tracking-widest text-zinc-600">
-          Library
-        </p>
-        {extras.map(({ href, label, icon: Icon }) => {
-          const active = pathname === href || pathname.startsWith(href + "/");
-          return (
-            <Link
-              key={href}
-              href={href}
-              className={cn(
-                "flex items-center gap-3 rounded-md px-2.5 py-2 text-sm transition-colors",
-                active
-                  ? "bg-indigo-500/15 text-indigo-300"
-                  : "text-zinc-400 hover:bg-white/[0.04] hover:text-zinc-200"
-              )}
-            >
-              <Icon className="h-4 w-4 shrink-0" />
-              <span className="truncate">{label}</span>
-            </Link>
-          );
-        })}
-      </nav>
-
-      {/* Bottom status */}
-      <div className="mt-auto border-t border-white/[0.06] p-3">
-        <div className="flex items-center gap-2 rounded-md bg-white/[0.03] px-3 py-2">
-          <span className="h-2 w-2 rounded-full bg-emerald-400 shadow-[0_0_6px_rgba(52,211,153,0.6)]" />
-          <span className="text-xs text-zinc-500">API ready · :8765</span>
+        {/* API status pill */}
+        <div
+          style={{
+            display: "flex", alignItems: "center", gap: 8,
+            padding: "8px 10px", fontSize: 12, color: "var(--n-ts)",
+            borderRadius: 6, marginTop: 8,
+          }}
+        >
+          <span
+            style={{
+              width: 7, height: 7, borderRadius: "50%",
+              background: apiOnline ? "var(--n-accent)" : "var(--n-danger)",
+              boxShadow: apiOnline
+                ? "0 0 0 3px rgba(16,185,129,0.18)"
+                : "0 0 0 3px rgba(239,68,68,0.18)",
+              animation: apiOnline ? "n-pulse 2s ease-in-out infinite" : "none",
+            }}
+          />
+          <span>{apiOnline ? "API connected" : "API offline"}</span>
+          <span
+            style={{
+              marginLeft: "auto", fontSize: 10, color: "var(--n-tm)",
+              fontFamily: "var(--font-geist-mono), monospace",
+            }}
+          >
+            :8765
+          </span>
         </div>
       </div>
     </aside>

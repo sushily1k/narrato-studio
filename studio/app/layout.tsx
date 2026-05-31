@@ -1,23 +1,27 @@
 import type { Metadata } from "next";
-import { Geist, Geist_Mono } from "next/font/google";
+import { Inter } from "next/font/google";
+import { JetBrains_Mono } from "next/font/google";
 import "./globals.css";
 import { Sidebar } from "@/components/layout/Sidebar";
 import { Header } from "@/components/layout/Header";
 import { Toaster } from "@/components/ui/sonner";
+import { StoreHydrator } from "@/components/shared/StoreHydrator";
 
-const geistSans = Geist({
-  variable: "--font-geist-sans",
+const inter = Inter({
+  variable: "--font-sans",
   subsets: ["latin"],
+  display: "swap",
 });
 
-const geistMono = Geist_Mono({
+const jetbrainsMono = JetBrains_Mono({
   variable: "--font-geist-mono",
   subsets: ["latin"],
+  display: "swap",
 });
 
 export const metadata: Metadata = {
-  title: "Narrato Studio",
-  description: "Local-first voice-cloning audiobook studio",
+  title: "Narrato — Studio",
+  description: "Your voice. Your story. On every device.",
 };
 
 export default function RootLayout({
@@ -28,13 +32,24 @@ export default function RootLayout({
   return (
     <html
       lang="en"
-      className={`${geistSans.variable} ${geistMono.variable} dark h-full antialiased`}
+      className={`${inter.variable} ${jetbrainsMono.variable} dark`}
+      style={{ height: "100%", background: "#0A0A0B" }}
     >
-      <body className="flex h-full bg-[#0f0f11] text-zinc-100">
+      <body
+        style={{
+          display: "flex",
+          height: "100vh",
+          overflow: "hidden",
+          background: "var(--n-bg)",
+          color: "var(--n-tp)",
+          margin: 0,
+        }}
+      >
+        <StoreHydrator />
         <Sidebar />
-        <div className="flex min-w-0 flex-1 flex-col">
+        <div style={{ flex: 1, minWidth: 0, display: "flex", flexDirection: "column", height: "100vh" }}>
           <Header />
-          <main className="flex-1 overflow-y-auto">{children}</main>
+          <main style={{ flex: 1, overflow: "auto" }}>{children}</main>
         </div>
         <Toaster />
       </body>

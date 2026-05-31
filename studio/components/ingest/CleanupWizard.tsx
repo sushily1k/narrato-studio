@@ -132,12 +132,26 @@ export function CleanupWizard({ options, onChange }: CleanupWizardProps) {
           onChange={(v) => set("tables", v)}
           options={[
             { value: "announce_read", label: "Announce & read rows (default)" },
-            { value: "placeholder",   label: "Skip with placeholder" },
+            { value: "placeholder",   label: "Skip with spoken text" },
           ]}
         />
         <p className="mt-2 text-xs text-zinc-600">
-          Announce: "The following table has N columns: …" then each row as prose
+          Announce: reads each row as prose · Skip: replaces the table with your spoken text
         </p>
+        {options.tables === "placeholder" && (
+          <div className="mt-3">
+            <label className="mb-1.5 block text-xs text-zinc-400">
+              Spoken text (read aloud instead of the table)
+            </label>
+            <input
+              type="text"
+              className="w-full rounded-lg border border-white/[0.08] bg-white/[0.04] px-3 py-2 text-sm text-zinc-200 placeholder-zinc-600 focus:border-indigo-500/50 focus:outline-none"
+              placeholder="Please refer to the print or digital edition for this table."
+              value={options.table_custom_text ?? ""}
+              onChange={(e) => set("table_custom_text", e.target.value || undefined)}
+            />
+          </div>
+        )}
       </Section>
 
       <Section title="URLs & Links">
@@ -148,10 +162,27 @@ export function CleanupWizard({ options, onChange }: CleanupWizardProps) {
           onChange={(v) => set("urls", v)}
           options={[
             { value: "remove",      label: "Remove" },
-            { value: "placeholder", label: "Replace with [link]" },
+            { value: "placeholder", label: "Replace with spoken text" },
             { value: "keep",        label: "Keep as-is" },
           ]}
         />
+        {options.urls === "placeholder" && (
+          <div className="mt-3">
+            <label className="mb-1.5 block text-xs text-zinc-400">
+              Spoken text (read aloud instead of each URL)
+            </label>
+            <input
+              type="text"
+              className="w-full rounded-lg border border-white/[0.08] bg-white/[0.04] px-3 py-2 text-sm text-zinc-200 placeholder-zinc-600 focus:border-indigo-500/50 focus:outline-none"
+              placeholder="please check the companion website for free resources"
+              value={options.url_custom_text ?? ""}
+              onChange={(e) => set("url_custom_text", e.target.value || undefined)}
+            />
+            <p className="mt-1.5 text-xs text-zinc-600">
+              Every URL in the manuscript is replaced with this sentence.
+            </p>
+          </div>
+        )}
       </Section>
 
       <Section title="Worksheets & Fill-ins">
@@ -161,10 +192,24 @@ export function CleanupWizard({ options, onChange }: CleanupWizardProps) {
           value={options.worksheets}
           onChange={(v) => set("worksheets", v)}
           options={[
-            { value: "placeholder", label: "Replace with placeholder" },
+            { value: "placeholder", label: "Replace with spoken text" },
             { value: "skip",        label: "Skip entirely" },
           ]}
         />
+        {options.worksheets === "placeholder" && (
+          <div className="mt-3">
+            <label className="mb-1.5 block text-xs text-zinc-400">
+              Spoken text (read aloud instead of the fill-in line)
+            </label>
+            <input
+              type="text"
+              className="w-full rounded-lg border border-white/[0.08] bg-white/[0.04] px-3 py-2 text-sm text-zinc-200 placeholder-zinc-600 focus:border-indigo-500/50 focus:outline-none"
+              placeholder="please fill in the blank"
+              value={options.worksheet_custom_text ?? ""}
+              onChange={(e) => set("worksheet_custom_text", e.target.value || undefined)}
+            />
+          </div>
+        )}
       </Section>
     </div>
   );

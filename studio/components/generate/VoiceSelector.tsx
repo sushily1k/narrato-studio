@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { Play, Square, Mic } from "lucide-react";
+import { Loader, Play, Square, Mic } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import {
   Select,
@@ -21,7 +21,10 @@ interface VoiceSelectorProps {
 
 export function VoiceSelector({ value, onChange, disabled }: VoiceSelectorProps) {
   const [voices, setVoices] = useState<Voice[]>([]);
-  const [previewing, setPreviewing] = useState(false);
+  const [jobId, setJobId] = useState<string | null>(null);
+  const [jobUrl, setJobUrl] = useState<string | null>(null);
+  const [generating, setGenerating] = useState(false);
+  const [playing, setPlaying] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
 
@@ -29,32 +32,67 @@ export function VoiceSelector({ value, onChange, disabled }: VoiceSelectorProps)
     api.voices.list().then(setVoices).catch(() => setVoices([]));
   }, []);
 
+  // Reset job state when selected voice changes
+  useEffect(() => {
+    audioRef.current?.pause();
+    setJobId(null); setJobUrl(null); setGenerating(false); setPlaying(false);
+  }, [value]);
+
+  // Poll while a job is running
+  useEffect(() => {
+    if (!jobId || !generating) return;
+    let alive = true;
+    (async () => {
+      while (alive) {
+        await new Promise<void>((r) => setTimeout(r, 1500));
+        if (!alive) break;
+        try {
+          const res = await api.voices.pollPreview(value, jobId);
+          if (!alive) break;
+          if (res.done) {
+            const url = URL.createObjectURL(res.blob);
+            setJobUrl(url);
+            setGenerating(false);
+            const audio = new Audio(url);
+            audioRef.current = audio;
+            audio.onended = () => setPlaying(false);
+            audio.play()
+              .then(() => setPlaying(true))
+              .catch(() => {});
+            return;
+          }
+        } catch (e) {
+          if (!alive) break;
+          setGenerating(false);
+          setError(e instanceof Error ? e.message : "Preview failed");
+          return;
+        }
+      }
+    })();
+    return () => { alive = false; };
+  }, [jobId]); // eslint-disable-line react-hooks/exhaustive-deps
+
   async function handlePreview() {
-    if (previewing) {
+    if (playing) {
       audioRef.current?.pause();
-      audioRef.current = null;
-      setPreviewing(false);
+      setPlaying(false);
       return;
     }
-    try {
-      setError(null);
-      setPreviewing(true);
-      const blob = await api.voices.preview(value);
-      const url = URL.createObjectURL(blob);
-      const audio = new Audio(url);
+    if (jobUrl) {
+      const audio = new Audio(jobUrl);
       audioRef.current = audio;
-      audio.onended = () => {
-        setPreviewing(false);
-        URL.revokeObjectURL(url);
-      };
-      audio.onerror = () => {
-        setPreviewing(false);
-        setError("Preview failed");
-        URL.revokeObjectURL(url);
-      };
-      audio.play();
+      audio.onended = () => setPlaying(false);
+      audio.play().catch(() => {});
+      setPlaying(true);
+      return;
+    }
+    if (generating) return;
+    setError(null);
+    try {
+      const { job_id } = await api.voices.previewStart(value);
+      setJobId(job_id);
+      setGenerating(true);
     } catch {
-      setPreviewing(false);
       setError("Preview failed");
     }
   }
@@ -86,11 +124,15 @@ export function VoiceSelector({ value, onChange, disabled }: VoiceSelectorProps)
           variant="outline"
           size="sm"
           onClick={handlePreview}
-          disabled={disabled || !value || voices.length === 0}
+          disabled={disabled || !value || voices.length === 0 || (generating && !jobUrl)}
           className="h-9 w-9 p-0 border-zinc-700 bg-zinc-900 text-zinc-400 hover:text-zinc-200"
-          title={previewing ? "Stop preview" : "Preview voice"}
+          title={playing ? "Stop" : generating ? "Generating…" : jobUrl ? "Play again" : "Preview voice"}
         >
-          {previewing ? <Square className="h-3.5 w-3.5" /> : <Play className="h-3.5 w-3.5" />}
+          {playing
+            ? <Square className="h-3.5 w-3.5" />
+            : generating
+              ? <Loader className="h-3.5 w-3.5 animate-spin" />
+              : <Play className="h-3.5 w-3.5" />}
         </Button>
       </div>
       {error && <p className="text-xs text-red-400">{error}</p>}

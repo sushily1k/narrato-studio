@@ -10,6 +10,7 @@ const CRUMBS: Record<string, [string, string]> = {
   "/repair":   ["Pipeline",  "Repair Studio"],
   "/export":   ["Pipeline",  "Export"],
   "/voices":   ["Library",   "Voices"],
+  "/pronunciations": ["Library", "Pronunciations"],
   "/docs":     ["Help",      "Docs"],
   "/settings": ["Settings",  "Settings"],
 };

@@ -4,7 +4,7 @@ import Link from "next/link";
 import { usePathname } from "next/navigation";
 import {
   LayoutDashboard, Upload, Edit3, AudioLines, Wrench,
-  Download, Mic, BookOpen, Settings, Lock, Check, Languages,
+  Download, Mic, BookOpen, Settings, Lock, Check, Languages, Volume2,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { useEffect, useState } from "react";
@@ -17,8 +17,9 @@ const NAV = [
   { section: "PIPELINE", id: "generate",  href: "/generate",  label: "Generate",      icon: AudioLines,n: 4 },
   { section: "PIPELINE", id: "repair",    href: "/repair",    label: "Repair Studio", icon: Wrench,    n: 5 },
   { section: "PIPELINE", id: "export",    href: "/export",    label: "Export",        icon: Download,  n: 6 },
-  { section: "LIBRARY",  id: "voices",    href: "/voices",    label: "Voice Library", icon: Mic },
-  { section: "BOTTOM",   id: "docs",      href: "/docs",      label: "Help & Docs",   icon: BookOpen },
+  { section: "LIBRARY",  id: "voices",    href: "/voices",    label: "Voice Library",  icon: Mic },
+  { section: "LIBRARY",  id: "pron",      href: "/pronunciations", label: "Pronunciations", icon: Volume2 },
+  { section: "BOTTOM",   id: "docs",      href: "/docs",      label: "Help & Docs",    icon: BookOpen },
 ];
 
 const SECTIONS = ["PROJECT", "PIPELINE", "LIBRARY"];

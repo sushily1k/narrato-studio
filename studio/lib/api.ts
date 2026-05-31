@@ -9,6 +9,7 @@ import type {
   JobStatusResponse,
   ModelInfo,
   ProjectSummary,
+  PronunciationRule,
   RepairClipRequest,
   RepairPatchRequest,
   RepairRegenRequest,
@@ -85,6 +86,21 @@ export const api = {
         chapters_by_status: (raw.chapters_by_status ?? {}) as Record<string, number>,
         active_jobs:        (raw.active_jobs ?? []) as string[],
       };
+    },
+  },
+
+  // ── Pronunciations ──────────────────────────────────────────────────────────
+  pronunciations: {
+    get: async (): Promise<PronunciationRule[]> => {
+      const raw = await req<{ rules: PronunciationRule[] }>("/v2/pronunciations");
+      return raw.rules ?? [];
+    },
+    save: async (rules: PronunciationRule[]): Promise<PronunciationRule[]> => {
+      const raw = await req<{ rules: PronunciationRule[] }>("/v2/pronunciations", {
+        method: "PUT",
+        body: JSON.stringify({ rules }),
+      });
+      return raw.rules ?? [];
     },
   },
 

@@ -50,6 +50,11 @@ _project: dict[str, Any] = {
 
 _PROJECT_FILE = Path(".narrato_project.json")
 
+# Project-level pronunciation lexicon — respellings applied to text at synthesis
+# time so names/jargon are read correctly, without altering the visible script.
+# Each rule: {"from": str, "to": str, "whole_word": bool, "match_case": bool}.
+_pronunciations: list[dict[str, Any]] = []
+
 # Storage abstraction (v1: local file system). Swap LocalStorage → S3Storage for
 # v2 cloud. Job state is held in the _jobs dict below (single source of truth);
 # the JobQueue abstraction in api/core/queue.py is reserved for the v2 Redis swap.
@@ -331,7 +336,7 @@ def _save_project() -> None:
     """Persist project state atomically: write a temp file then replace, so a
     crash mid-write can never corrupt the existing project file."""
     try:
-        data = {"project": _project, "chapters": list(_chapters.values())}
+        data = {"project": _project, "chapters": list(_chapters.values()), "pronunciations": _pronunciations}
         tmp = _PROJECT_FILE.with_name(_PROJECT_FILE.name + ".tmp")
         tmp.write_text(json.dumps(data, indent=2, default=str), encoding="utf-8")
         tmp.replace(_PROJECT_FILE)
@@ -375,11 +380,28 @@ def _load_project() -> None:
         _project.update(data.get("project", {}))
         for ch in data.get("chapters", []):
             _chapters[ch["id"]] = ch
+        _pronunciations.clear()
+        _pronunciations.extend(data.get("pronunciations", []))
     except Exception:
         pass
 
 
 _load_project()
+
+
+def _apply_pronunciations(text: str) -> str:
+    """Apply the project's pronunciation respellings to text just before synthesis.
+    Replaces a source spelling with a phonetic respelling (e.g. 'Nguyen' → 'Win')
+    so the TTS reads it correctly, without changing the human-readable script."""
+    for rule in _pronunciations:
+        src = (rule.get("from") or "").strip()
+        dst = rule.get("to") or ""
+        if not src:
+            continue
+        pattern = (r"\b" + re.escape(src) + r"\b") if rule.get("whole_word", True) else re.escape(src)
+        flags = 0 if rule.get("match_case") else re.IGNORECASE
+        text = re.sub(pattern, lambda _m, d=dst: d, text, flags=flags)
+    return text
 
 
 def _resolve_voice(voice_name: str, voices_dir: Path) -> Path | None:
@@ -893,7 +915,49 @@ async def get_project(user: User = Depends(get_current_user)) -> dict[str, Any]:
             for status in ("pending", "approved", "generating", "done", "failed")
         },
         "active_jobs": active_jobs,
+        "pronunciation_count": len(_pronunciations),
     }
+
+
+class PronunciationRule(BaseModel):
+    src: str = Field(alias="from")
+    to: str
+    whole_word: bool = True
+    match_case: bool = False
+    model_config = {"populate_by_name": True}
+
+
+class PronunciationsBody(BaseModel):
+    rules: list[PronunciationRule]
+
+
+def _pronunciations_out() -> list[dict[str, Any]]:
+    return [
+        {"from": r["from"], "to": r["to"], "whole_word": r.get("whole_word", True), "match_case": r.get("match_case", False)}
+        for r in _pronunciations
+    ]
+
+
+@router.get("/pronunciations", summary="Get the project pronunciation lexicon")
+async def get_pronunciations(user: User = Depends(get_current_user)) -> dict[str, Any]:
+    return {"rules": _pronunciations_out()}
+
+
+@router.put("/pronunciations", summary="Replace the project pronunciation lexicon")
+async def put_pronunciations(
+    body: PronunciationsBody,
+    user: User = Depends(get_current_user),
+) -> dict[str, Any]:
+    _pronunciations.clear()
+    for r in body.rules:
+        src = r.src.strip()
+        if not src:
+            continue
+        _pronunciations.append(
+            {"from": src, "to": r.to, "whole_word": r.whole_word, "match_case": r.match_case}
+        )
+    _save_project()
+    return {"rules": _pronunciations_out()}
 
 
 @router.get("/chapters", summary="List all chapters")
@@ -1024,6 +1088,9 @@ async def _run_generation_job(job_id: str, req: GenerateJobRequest) -> None:
             text_for_tts = ch["translated_text"]
         else:
             text_for_tts = ch["text"]
+
+        # Apply the project pronunciation lexicon transparently (script stays as-is).
+        text_for_tts = _apply_pronunciations(text_for_tts)
 
         chunks = _split_chunks_with_para(text_for_tts, max_chars=req.chunk_size)
         job["total_chunks"] = len(chunks)

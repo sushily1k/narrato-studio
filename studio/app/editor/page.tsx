@@ -2,7 +2,8 @@
 
 import { useState, useEffect } from "react";
 import { useRouter } from "next/navigation";
-import { ArrowRight, BookOpen, CheckCheck, Loader } from "lucide-react";
+import Link from "next/link";
+import { ArrowRight, BookOpen, CheckCheck, Loader, Volume2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { ChapterList } from "@/components/editor/ChapterList";
 import { ScriptEditor } from "@/components/editor/ScriptEditor";
@@ -122,6 +123,16 @@ export default function EditorPage() {
           </p>
         </div>
         <div className="flex items-center gap-2">
+          <Link href="/pronunciations">
+            <Button
+              size="sm"
+              variant="outline"
+              className="h-8 gap-1.5 border-white/[0.1] text-xs text-zinc-300 hover:border-white/20 hover:text-white"
+            >
+              <Volume2 className="h-3.5 w-3.5" />
+              Pronunciations
+            </Button>
+          </Link>
           <Button
             size="sm"
             variant="outline"

@@ -82,6 +82,13 @@ export interface ProjectSummary {
   active_jobs: string[];
 }
 
+export interface PronunciationRule {
+  from: string;
+  to: string;
+  whole_word: boolean;
+  match_case: boolean;
+}
+
 export interface JobStatusResponse {
   job_id: string;
   status: "queued" | "running" | "done" | "failed" | "cancelled";

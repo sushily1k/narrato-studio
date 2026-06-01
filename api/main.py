@@ -195,8 +195,11 @@ async def startup_event():
     else:
         print(f"[narrato] WARNING: No voices found in {settings.voices_dir.resolve()}", flush=True)
 
-    # Load standard and multilingual models in a background thread so they're
-    # ready without blocking the server. Each is only loaded if downloaded.
+    # Standard + Multilingual can be preloaded in a background thread, but on
+    # 32 GB Apple Silicon preloading all three models overcommits shared RAM and
+    # forces heavy swapping that starves the GPU. By default we load them ON
+    # DEMAND (first use auto-loads via _get_model_for_id), keeping RAM free for
+    # Turbo. Set NARRATO_PRELOAD_ALL_MODELS=1 to preload eagerly.
     import asyncio, concurrent.futures
     _executor = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="model-loader")
 
@@ -224,7 +227,14 @@ async def startup_event():
             except Exception as e:
                 print(f"[narrato] Multilingual model load failed: {e}", flush=True)
 
-    asyncio.create_task(_load_extra_models())
+    if os.environ.get("NARRATO_PRELOAD_ALL_MODELS") == "1":
+        asyncio.create_task(_load_extra_models())
+    else:
+        print(
+            "[narrato] Standard/Multilingual will load on first use "
+            "(set NARRATO_PRELOAD_ALL_MODELS=1 to preload all three).",
+            flush=True,
+        )
 
 
 # ── Mount v2 router ───────────────────────────────────────────────────────────

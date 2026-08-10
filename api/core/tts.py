@@ -18,8 +18,11 @@ the CLIs without a circular import.
 
 from __future__ import annotations
 
+import hashlib
 import inspect
+import itertools
 import re
+import sys
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -42,6 +45,103 @@ INTER_CHUNK_SILENCE_SEC = 0.35
 # accepted separately, so this can only ever resolve more voices than before,
 # never fewer.
 VOICE_EXTENSIONS = (".wav", ".mp3", ".m4a", ".flac", ".webm", ".ogg")
+
+# Upper bound we will honour for a caller-supplied chunk size. The model is
+# capped at 1000 speech tokens ≈ 40 s of audio per generate call and exceeding
+# it truncates SILENTLY, so this is a guard rail rather than a preference.
+MAX_CHUNK_MAX_CHARS = 500
+
+# What the 1000-token cap works out to in wall-clock audio.
+MAX_AUDIO_SECONDS_PER_CHUNK = 40
+
+# `prepare_conditionals` asserts the reference prompt is longer than this.
+# Surfaced in the voice listing so callers can preflight instead of failing
+# mid-render.
+MIN_VOICE_SECONDS = 5.0
+
+
+# ── Errors ────────────────────────────────────────────────────────────────────
+# These exist so HTTP handlers can tell "retry after a reset" from "this text
+# will never work" from "you asked for a voice that does not exist". Previously
+# all three arrived as RuntimeError and were mapped to 422, which made an
+# out-of-memory wedge indistinguishable from malformed input.
+
+
+class VoiceNotFoundError(Exception):
+    """The requested voice does not exist -> 404."""
+
+    def __init__(self, voice_name: str, available: list[str] | None = None):
+        self.voice_name = voice_name
+        self.available = available or []
+        detail = f"Voice '{voice_name}' not found."
+        if self.available:
+            shown = ", ".join(self.available[:20])
+            more = "" if len(self.available) <= 20 else f" (+{len(self.available) - 20} more)"
+            detail += f" Available voices: {shown}{more}"
+        else:
+            detail += " No voices are installed."
+        super().__init__(detail)
+
+
+class InvalidInputError(Exception):
+    """Input is genuinely unusable -> 422."""
+
+
+class ModelNotReadyError(Exception):
+    """Model is not loaded yet -> 503."""
+
+
+class BackendExhaustedError(Exception):
+    """Out of memory, or the accelerator is wedged -> 503, retry after reset."""
+
+
+# Substrings that identify an allocator failure rather than a logic error.
+# MPS surfaces these as bare RuntimeError, which is why the old catch-all
+# mapped a memory wedge to 422.
+_EXHAUSTION_MARKERS = (
+    "out of memory",
+    "insufficient memory",
+    "invalid buffer size",
+    "failed to allocate",
+    "cannot allocate",
+    "mps backend out of memory",
+    "unable to allocate",
+)
+
+
+def is_backend_exhaustion(exc: BaseException) -> bool:
+    """True if `exc` looks like an allocator failure rather than bad input."""
+    if isinstance(exc, MemoryError):
+        return True
+    for cls_name in ("OutOfMemoryError",):
+        cuda_err = getattr(torch.cuda, cls_name, None)
+        if cuda_err is not None and isinstance(exc, cuda_err):
+            return True
+    text = str(exc).lower()
+    return any(marker in text for marker in _EXHAUSTION_MARKERS)
+
+
+# ── Usage counters ────────────────────────────────────────────────────────────
+# `syntheses_since_start` lets callers restart on actual memory pressure rather
+# than a hardcoded every-N-calls guess.
+_SYNTHESES_SINCE_START = itertools.count()
+_synthesis_total = 0
+
+
+def note_synthesis() -> int:
+    global _synthesis_total
+    _synthesis_total = next(_SYNTHESES_SINCE_START) + 1
+    return _synthesis_total
+
+
+def syntheses_since_start() -> int:
+    return _synthesis_total
+
+
+def reset_counters() -> None:
+    global _SYNTHESES_SINCE_START, _synthesis_total
+    _SYNTHESES_SINCE_START = itertools.count()
+    _synthesis_total = 0
 
 
 @dataclass(frozen=True)
@@ -137,6 +237,164 @@ def resolve_voice_path(voice_name: str, voices_dir: Path) -> Path | None:
     return None
 
 
+def list_voices(voices_dir: Path) -> list[dict]:
+    """Every installed voice with the metadata needed to preflight a render.
+
+    `seconds` matters beyond display: `prepare_conditionals` asserts the prompt
+    is longer than MIN_VOICE_SECONDS, so `too_short` marks voices that would
+    fail at synthesis time — after a render has already started.
+    """
+    import soundfile as sf
+
+    if not voices_dir.exists():
+        return []
+
+    out: list[dict] = []
+    seen: set[str] = set()
+
+    def describe(name: str, path: Path) -> dict:
+        entry: dict = {"name": name, "file": str(path.relative_to(voices_dir))}
+        try:
+            info = sf.info(str(path))
+            entry["seconds"] = round(info.duration, 2)
+            entry["sample_rate"] = info.samplerate
+            entry["channels"] = info.channels
+            entry["too_short"] = info.duration <= MIN_VOICE_SECONDS
+        except Exception as exc:  # unreadable/corrupt file — say so, do not hide it
+            entry["seconds"] = None
+            entry["sample_rate"] = None
+            entry["channels"] = None
+            entry["too_short"] = None
+            entry["error"] = f"{type(exc).__name__}: {exc}"
+        return entry
+
+    for ext in VOICE_EXTENSIONS:
+        for path in sorted(voices_dir.glob(f"*{ext}")):
+            if path.stem not in seen:
+                seen.add(path.stem)
+                out.append(describe(path.stem, path))
+
+    for subdir in sorted(p for p in voices_dir.iterdir() if p.is_dir()):
+        if subdir.name in seen:
+            continue
+        for ext in VOICE_EXTENSIONS:
+            ref = subdir / f"reference{ext}"
+            if ref.exists():
+                seen.add(subdir.name)
+                out.append(describe(subdir.name, ref))
+                break
+
+    return sorted(out, key=lambda v: v["name"])
+
+
+def voice_names(voices_dir: Path) -> list[str]:
+    """Just the names — used to make a 404 actionable."""
+    return [v["name"] for v in list_voices(voices_dir)]
+
+
+def _fingerprint(paths: list[Path]) -> str:
+    """Cheap change-detector over file identity, not content.
+
+    Hashing ~1 GB of safetensors at startup would be too slow to be worth it,
+    so this hashes (name, size, mtime). It reliably detects a weights swap or
+    an edited voice sample, which is the question being asked; it is not a
+    content hash and is not claimed to be one.
+    """
+    h = hashlib.sha256()
+    for p in sorted(paths):
+        try:
+            st = p.stat()
+        except OSError:
+            continue
+        h.update(p.name.encode())
+        h.update(str(st.st_size).encode())
+        h.update(str(st.st_mtime_ns).encode())
+    return h.hexdigest()[:12]
+
+
+def voices_fingerprint(voices_dir: Path) -> str:
+    if not voices_dir.exists():
+        return "none"
+    files = [p for p in voices_dir.rglob("*") if p.is_file() and p.suffix.lower() in VOICE_EXTENSIONS]
+    return _fingerprint(files) if files else "none"
+
+
+def model_fingerprint(model) -> str:
+    """Identify the loaded checkpoint so a weights change is visible downstream.
+
+    Never raises: an unidentifiable model reports "unknown" rather than
+    breaking startup.
+    """
+    try:
+        module = sys.modules.get(type(model).__module__)
+        repo_id = getattr(module, "REPO_ID", None)
+        if repo_id is None:
+            return "unknown"
+        from huggingface_hub import hf_hub_download
+
+        # Already cached — this resolves the local path without a download.
+        anchor = Path(hf_hub_download(repo_id=repo_id, filename="tokenizer.json"))
+        ckpt_dir = anchor.parent
+        files = [p for p in ckpt_dir.iterdir() if p.is_file()]
+        return f"{type(model).__name__.lower()}-{_fingerprint(files)}"
+    except Exception:
+        return "unknown"
+
+
+def memory_used_mb(device: str) -> float | None:
+    """Accelerator memory in use, so callers can restart on real pressure."""
+    try:
+        if device == "mps":
+            # driver_allocated is the number that tracks the wedge; the
+            # current_allocated figure omits cached blocks.
+            fn = getattr(torch.mps, "driver_allocated_memory", None) or getattr(
+                torch.mps, "current_allocated_memory", None
+            )
+            return round(fn() / (1024 * 1024), 1) if fn else None
+        if device == "cuda":
+            return round(torch.cuda.memory_allocated() / (1024 * 1024), 1)
+        import resource
+
+        rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        # macOS reports bytes, Linux kibibytes.
+        divisor = 1024 * 1024 if sys.platform == "darwin" else 1024
+        return round(rss / divisor, 1)
+    except Exception:
+        return None
+
+
+# Accepted by the OpenAI-compatible request model but not implemented. Declared
+# so a caller can discover the no-op instead of inferring it from output that
+# never changes.
+UNSUPPORTED_PARAMS = ("speed", "instructions")
+
+
+def health_payload(
+    model,
+    device: str,
+    voices_dir: Path,
+    model_version: str | None = None,
+    extra: dict | None = None,
+) -> dict:
+    """The diagnostic /health body shared by both servers."""
+    payload = {
+        "unsupported_params": list(UNSUPPORTED_PARAMS),
+        "status": "ok" if model is not None else "loading",
+        "device": device,
+        "model_loaded": model is not None,
+        "syntheses_since_start": syntheses_since_start(),
+        "memory_used_mb": memory_used_mb(device),
+        "model_version": model_version or "unknown",
+        "voices_version": voices_fingerprint(voices_dir),
+        "chunk_max_chars_default": DEFAULT_CHUNK_MAX_CHARS,
+        "chunk_max_chars_limit": MAX_CHUNK_MAX_CHARS,
+        "max_audio_seconds_per_chunk": MAX_AUDIO_SECONDS_PER_CHUNK,
+    }
+    if extra:
+        payload.update(extra)
+    return payload
+
+
 def ensure_wav(audio_path: Path) -> Path:
     if audio_path.suffix.lower() == ".wav":
         return audio_path
@@ -159,6 +417,7 @@ def generate_audio(
     cfg_weight: float | None = None,
     max_chars: int = DEFAULT_CHUNK_MAX_CHARS,
     capabilities: ModelCapabilities | None = None,
+    allow_voice_fallback: bool = False,
 ) -> np.ndarray:
     """Synthesize `text` in `voice_name`. Returns a float32 mono array.
 
@@ -175,21 +434,44 @@ def generate_audio(
     Turbo ships min_p=0.00/top_p=0.95/top_k=1000, Standard ships
     min_p=0.05/top_p=1.0 and accepts neither top_k nor norm_loudness. Only the
     two values identical across both are set explicitly.
+
+    `allow_voice_fallback` restores the old behaviour of quietly substituting
+    the default voice for an unknown name. It defaults to off because the
+    failure was silent: a typo produced a complete, plausible, wrong-voice
+    render that nobody noticed until they listened.
+
+    Raises VoiceNotFoundError, InvalidInputError, ModelNotReadyError or
+    BackendExhaustedError — see the error classes above for the HTTP mapping.
     """
+    # Request validation first, server state second: a voice name that does not
+    # exist is wrong whether or not the model happens to be loaded, and a caller
+    # retrying a 503 forever because their voice was misspelled is exactly the
+    # confusion this taxonomy exists to prevent.
+    voice_path = resolve_voice_path(voice_name, voices_dir)
+    if voice_path is None:
+        if not allow_voice_fallback:
+            raise VoiceNotFoundError(voice_name, voice_names(voices_dir))
+        voice_path = resolve_voice_path(default_voice, voices_dir)
+        if voice_path is None:
+            raise VoiceNotFoundError(voice_name, voice_names(voices_dir))
+        print(
+            f"[tts] WARNING: voice {voice_name!r} not found — falling back to "
+            f"{default_voice!r}. This render will not be in the requested voice.",
+            flush=True,
+        )
+
+    if model is None:
+        raise ModelNotReadyError("Model is still loading; retry shortly.")
+
     caps = capabilities if capabilities is not None else detect_capabilities(model)
 
     # Clamp to the ranges the Gradio app exposes; out-of-range destabilises the
     # model rather than erroring.
     exag = 0.5 if exaggeration is None else min(2.0, max(0.0, float(exaggeration)))
 
-    voice_path = resolve_voice_path(voice_name, voices_dir)
-    if voice_path is None:
-        voice_path = resolve_voice_path(default_voice, voices_dir)
-    if voice_path is None:
-        raise RuntimeError(
-            f"Voice '{voice_name}' not found and no default voice available. "
-            f"Add a WAV or MP3 file to {voices_dir}/"
-        )
+    # Guard rail, not a preference: past MAX_CHUNK_MAX_CHARS a chunk can exceed
+    # the 1000-token cap, which truncates the audio without an error.
+    max_chars = max(1, min(MAX_CHUNK_MAX_CHARS, int(max_chars)))
 
     ref_wav = ensure_wav(voice_path)
 
@@ -206,7 +488,7 @@ def generate_audio(
 
     chunks = split_into_chunks(text, max_chars=max_chars)
     if not chunks:
-        raise RuntimeError("No text chunks parsed from input.")
+        raise InvalidInputError("No text chunks parsed from input.")
 
     gen_kwargs: dict[str, object] = {
         "audio_prompt_path": None,
@@ -227,7 +509,16 @@ def generate_audio(
     segments: list[np.ndarray] = []
 
     for i, chunk in enumerate(chunks):
-        wav = model.generate(chunk, **gen_kwargs)
+        try:
+            wav = model.generate(chunk, **gen_kwargs)
+        except Exception as exc:
+            # An allocator failure mid-render is a retry-after-reset condition,
+            # not bad input. Distinguishing them is the whole point.
+            if is_backend_exhaustion(exc):
+                raise BackendExhaustedError(
+                    f"Backend out of memory at chunk {i + 1}/{len(chunks)}: {exc}"
+                ) from exc
+            raise
         segments.append(wav.squeeze(0).numpy().astype(np.float32))
         del wav
         if i < len(chunks) - 1:
@@ -237,4 +528,5 @@ def generate_audio(
 
     combined = np.concatenate(segments)
     segments.clear()
+    note_synthesis()
     return combined

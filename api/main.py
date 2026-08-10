@@ -28,6 +28,7 @@ from pydantic import BaseModel
 
 from api.core import tts as tts_core
 from api.core.auth import User, get_current_user
+from api.core.http_errors import as_http_exception
 
 os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
 
@@ -50,12 +51,14 @@ ensure_wav = tts_core.ensure_wav
 
 # What the loaded checkpoint honours; set at startup alongside MODEL.
 CAPABILITIES: tts_core.ModelCapabilities | None = None
+MODEL_VERSION: str = "unknown"
 
 
 def generate_audio(text: str, voice_name: str, voices_dir: Path, default_voice: str) -> np.ndarray:
     return tts_core.generate_audio(
         MODEL, text, voice_name, voices_dir, default_voice, DEVICE,
         capabilities=CAPABILITIES,
+        allow_voice_fallback=settings.voice_fallback,
     )
 
 
@@ -90,7 +93,7 @@ app.mount("/files", StaticFiles(directory=str(output_dir)), name="files")
 
 @app.on_event("startup")
 async def startup_event():
-    global MODEL, CAPABILITIES
+    global MODEL, CAPABILITIES, MODEL_VERSION
     from api.v2.router import set_server_state, register_model
 
     # Wire voices_dir immediately so list/upload/delete work before model loads
@@ -100,9 +103,10 @@ async def startup_event():
     print(f"[narrato] Loading Chatterbox Turbo on {DEVICE}…", flush=True)
     MODEL = ChatterboxTurboTTS.from_pretrained(DEVICE)
     CAPABILITIES = tts_core.detect_capabilities(MODEL)
+    MODEL_VERSION = tts_core.model_fingerprint(MODEL)
     print(
         f"[narrato] Turbo ready (emotion={'yes' if CAPABILITIES.emotion else 'no'}, "
-        f"cfg={'yes' if CAPABILITIES.cfg else 'no'}). "
+        f"cfg={'yes' if CAPABILITIES.cfg else 'no'}, version={MODEL_VERSION}). "
         f"Voices dir: {settings.voices_dir.resolve()}",
         flush=True,
     )
@@ -186,6 +190,17 @@ async def list_models():
     }
 
 
+@app.get("/v1/voices")
+async def list_voices_v1():
+    """Installed voices, for preflight validation before committing a render.
+
+    Mirrors /v2/voices with the duration and sample-rate fields that make it
+    usable as a preflight check — a prompt shorter than MIN_VOICE_SECONDS fails
+    inside prepare_conditionals once synthesis has already started.
+    """
+    return {"voices": tts_core.list_voices(settings.voices_dir)}
+
+
 @app.post("/v1/audio/speech")
 async def text_to_speech(request: TTSRequest, user: User = Depends(get_current_user)):
     if not request.input or not request.input.strip():
@@ -204,10 +219,8 @@ async def text_to_speech(request: TTSRequest, user: User = Depends(get_current_u
             settings.voices_dir,
             settings.default_voice,
         )
-    except RuntimeError as exc:
-        raise HTTPException(status_code=422, detail=str(exc))
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"Generation failed: {exc}")
+        raise as_http_exception(exc) from exc
 
     fmt = request.response_format.lower()
     if fmt in ("wav", "pcm"):
@@ -236,13 +249,14 @@ async def text_to_speech(request: TTSRequest, user: User = Depends(get_current_u
 
 @app.get("/health")
 async def health():
-    return {
-        "status": "ok",
-        "device": DEVICE,
-        "model_loaded": MODEL is not None,
-        "app": "narrato",
-        "version": "2.0.0",
-    }
+    return tts_core.health_payload(
+        MODEL, DEVICE, settings.voices_dir, MODEL_VERSION,
+        extra={
+            "app": "narrato",
+            "version": "2.0.0",
+            "voice_fallback": settings.voice_fallback,
+        },
+    )
 
 
 # ── Entry point ───────────────────────────────────────────────────────────────

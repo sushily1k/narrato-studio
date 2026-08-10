@@ -15,6 +15,11 @@ class Settings(BaseSettings):
     host: str = "127.0.0.1"
     port: int = 8765
     default_voice: str = "default"
+    # Off by default: substituting default_voice for an unknown name is silent,
+    # so a typo yields a complete, plausible, wrong-voice render. Set
+    # NARRATO_VOICE_FALLBACK=1 for OpenAI-compatible clients that send their own
+    # voice names.
+    voice_fallback: bool = False
 
     model_config = {"env_prefix": "NARRATO_", "env_file": ".env"}
 

@@ -161,5 +161,162 @@ class TestKwargGating(unittest.TestCase):
             self.assertEqual(accepted, expected)
 
 
+class TestErrorTaxonomy(unittest.TestCase):
+    """A memory wedge must not look like malformed input."""
+
+    def test_recognises_allocator_failures(self):
+        for msg in (
+            "MPS backend out of memory (MPS allocated: 8.00 GB)",
+            "RuntimeError: Invalid buffer size: 12.00 GB",
+            "failed to allocate 2097152 bytes",
+            "CUDA out of memory. Tried to allocate 200.00 MiB",
+        ):
+            self.assertTrue(
+                tts_core.is_backend_exhaustion(RuntimeError(msg)), msg
+            )
+        self.assertTrue(tts_core.is_backend_exhaustion(MemoryError()))
+
+    def test_does_not_misclassify_ordinary_errors(self):
+        for msg in (
+            "Audio prompt must be longer than 5 seconds!",
+            "No text chunks parsed from input.",
+            "shape mismatch in tensor",
+        ):
+            self.assertFalse(
+                tts_core.is_backend_exhaustion(RuntimeError(msg)), msg
+            )
+
+    def test_http_mapping(self):
+        from api.core.http_errors import as_http_exception
+
+        cases = [
+            (tts_core.VoiceNotFoundError("bob", ["alice"]), 404),
+            (tts_core.ModelNotReadyError("loading"), 503),
+            (tts_core.BackendExhaustedError("oom"), 503),
+            (tts_core.InvalidInputError("empty"), 422),
+            (RuntimeError("MPS backend out of memory"), 503),
+            (ValueError("something else"), 500),
+        ]
+        for exc, expected in cases:
+            self.assertEqual(as_http_exception(exc).status_code, expected, repr(exc))
+
+    def test_voice_not_found_names_the_alternatives(self):
+        exc = tts_core.VoiceNotFoundError("young_male_v4", ["young_male_v3", "sushil"])
+        self.assertIn("young_male_v4", str(exc))
+        self.assertIn("young_male_v3", str(exc))
+
+    def test_retry_after_on_503_only(self):
+        from api.core.http_errors import as_http_exception
+
+        self.assertIn("Retry-After", as_http_exception(tts_core.BackendExhaustedError("x")).headers or {})
+        self.assertFalse((as_http_exception(tts_core.InvalidInputError("x")).headers or {}))
+
+
+class TestVoiceListing(unittest.TestCase):
+    def setUp(self):
+        import tempfile
+
+        self.tmp = Path(tempfile.mkdtemp())
+
+    def test_empty_dir(self):
+        self.assertEqual(tts_core.list_voices(self.tmp), [])
+
+    def test_missing_dir(self):
+        self.assertEqual(tts_core.list_voices(self.tmp / "nope"), [])
+
+    def test_reports_duration_and_flags_short_prompts(self):
+        import numpy as np
+        import soundfile as sf
+
+        sr = 22050
+        sf.write(str(self.tmp / "longenough.wav"), np.zeros(sr * 8, dtype="float32"), sr)
+        sf.write(str(self.tmp / "tooshort.wav"), np.zeros(sr * 2, dtype="float32"), sr)
+
+        by_name = {v["name"]: v for v in tts_core.list_voices(self.tmp)}
+        self.assertAlmostEqual(by_name["longenough"]["seconds"], 8.0, places=1)
+        self.assertEqual(by_name["longenough"]["sample_rate"], sr)
+        self.assertFalse(by_name["longenough"]["too_short"])
+        # prepare_conditionals asserts > 5s, so this one would fail mid-render.
+        self.assertTrue(by_name["tooshort"]["too_short"])
+
+    def test_unreadable_file_reports_error_rather_than_vanishing(self):
+        (self.tmp / "broken.wav").write_bytes(b"not audio")
+        entry = tts_core.list_voices(self.tmp)[0]
+        self.assertEqual(entry["name"], "broken")
+        self.assertIsNone(entry["seconds"])
+        self.assertIn("error", entry)
+
+
+class TestFingerprints(unittest.TestCase):
+    def setUp(self):
+        import tempfile
+
+        self.tmp = Path(tempfile.mkdtemp())
+
+    def test_none_when_empty(self):
+        self.assertEqual(tts_core.voices_fingerprint(self.tmp), "none")
+
+    def test_changes_when_a_voice_changes(self):
+        import numpy as np
+        import soundfile as sf
+
+        sf.write(str(self.tmp / "a.wav"), np.zeros(1000, dtype="float32"), 22050)
+        before = tts_core.voices_fingerprint(self.tmp)
+        sf.write(str(self.tmp / "b.wav"), np.zeros(2000, dtype="float32"), 22050)
+        self.assertNotEqual(before, tts_core.voices_fingerprint(self.tmp))
+
+    def test_stable_across_calls(self):
+        import numpy as np
+        import soundfile as sf
+
+        sf.write(str(self.tmp / "a.wav"), np.zeros(1000, dtype="float32"), 22050)
+        self.assertEqual(
+            tts_core.voices_fingerprint(self.tmp), tts_core.voices_fingerprint(self.tmp)
+        )
+
+    def test_model_fingerprint_never_raises(self):
+        self.assertEqual(tts_core.model_fingerprint(object()), "unknown")
+
+
+class TestHealthPayload(unittest.TestCase):
+    def setUp(self):
+        import tempfile
+
+        self.tmp = Path(tempfile.mkdtemp())
+
+    def test_reports_loading_before_model_ready(self):
+        p = tts_core.health_payload(None, "cpu", self.tmp)
+        self.assertEqual(p["status"], "loading")
+        self.assertFalse(p["model_loaded"])
+
+    def test_contains_the_fields_storypipe_asked_for(self):
+        p = tts_core.health_payload(object(), "cpu", self.tmp, "chatterbox-abc123")
+        for field in (
+            "status", "device", "model_loaded", "syntheses_since_start",
+            "memory_used_mb", "model_version", "voices_version",
+            "chunk_max_chars_default", "chunk_max_chars_limit",
+            "max_audio_seconds_per_chunk",
+        ):
+            self.assertIn(field, p)
+        self.assertEqual(p["model_version"], "chatterbox-abc123")
+        self.assertEqual(p["chunk_max_chars_default"], 230)
+
+    def test_declares_accepted_but_unimplemented_params(self):
+        # `speed` is accepted by the OpenAI-compatible request model and does
+        # nothing. Declaring it beats letting a caller infer the no-op from
+        # output that never changes.
+        p = tts_core.health_payload(object(), "cpu", self.tmp)
+        self.assertIn("speed", p["unsupported_params"])
+
+    def test_synthesis_counter(self):
+        tts_core.reset_counters()
+        self.assertEqual(tts_core.syntheses_since_start(), 0)
+        tts_core.note_synthesis()
+        tts_core.note_synthesis()
+        self.assertEqual(tts_core.syntheses_since_start(), 2)
+        tts_core.reset_counters()
+        self.assertEqual(tts_core.syntheses_since_start(), 0)
+
+
 if __name__ == "__main__":
     unittest.main()

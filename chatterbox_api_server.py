@@ -33,6 +33,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 
 from api.core import tts as tts_core
+from api.core.http_errors import as_http_exception
 
 os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
 
@@ -50,6 +51,11 @@ MODEL = None
 CAPABILITIES: tts_core.ModelCapabilities | None = None
 VOICES_DIR: Path = Path("voices")
 DEFAULT_VOICE: str = "default"
+MODEL_VERSION: str = "unknown"
+# Off by default: a silent substitution produces a complete, plausible,
+# wrong-voice render. Enable with --voice-fallback for OpenAI-compatible
+# clients that send their own voice names (OpenClaw sends "alloy" etc.).
+VOICE_FALLBACK: bool = False
 
 # ── Chunking, voice resolution and synthesis live in api/core/tts.py ─────────
 # Re-exported here so existing importers of this module keep working.
@@ -78,6 +84,7 @@ def generate_audio(
         exaggeration=exaggeration,
         cfg_weight=cfg_weight,
         capabilities=CAPABILITIES,
+        allow_voice_fallback=VOICE_FALLBACK,
     )
 
 
@@ -126,7 +133,7 @@ class TTSRequest(BaseModel):
 
 @app.on_event("startup")
 async def startup_event():
-    global MODEL, CAPABILITIES
+    global MODEL, CAPABILITIES, MODEL_VERSION
     from chatterbox.tts import ChatterboxTTS
     print(f"[chatterbox-api] Loading model on {DEVICE}…", flush=True)
     # Original Chatterbox, not Turbo: Turbo's weights ship emotion_adv=False and
@@ -135,10 +142,12 @@ async def startup_event():
     # controls, which is the trade we want for narration.
     MODEL = ChatterboxTTS.from_pretrained(DEVICE)
     CAPABILITIES = tts_core.detect_capabilities(MODEL)
+    MODEL_VERSION = tts_core.model_fingerprint(MODEL)
     print(
         f"[chatterbox-api] Model ready ({type(MODEL).__name__}, "
         f"emotion={'yes' if CAPABILITIES.emotion else 'NOT SUPPORTED by these weights'}, "
-        f"cfg={'yes' if CAPABILITIES.cfg else 'no (Turbo)'}). "
+        f"cfg={'yes' if CAPABILITIES.cfg else 'no (Turbo)'}, "
+        f"version={MODEL_VERSION}). "
         f"Voices dir: {VOICES_DIR.resolve()}",
         flush=True,
     )
@@ -166,6 +175,17 @@ async def list_models():
     }
 
 
+@app.get("/v1/voices")
+async def list_voices_v1():
+    """Installed voices, for preflight validation before committing a render.
+
+    `seconds` is not decoration: a reference prompt shorter than
+    MIN_VOICE_SECONDS fails inside prepare_conditionals at synthesis time, so
+    `too_short` lets a caller catch that before starting.
+    """
+    return {"voices": tts_core.list_voices(VOICES_DIR)}
+
+
 @app.post("/v1/audio/speech")
 async def text_to_speech(request: TTSRequest):
     if not request.input or not request.input.strip():
@@ -182,10 +202,8 @@ async def text_to_speech(request: TTSRequest):
             exaggeration=request.exaggeration,
             cfg_weight=request.cfg_weight,
         )
-    except RuntimeError as exc:
-        raise HTTPException(status_code=422, detail=str(exc))
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"Generation failed: {exc}")
+        raise as_http_exception(exc) from exc
 
     fmt = request.response_format.lower()
     if fmt in ("wav", "pcm"):
@@ -216,12 +234,15 @@ async def text_to_speech(request: TTSRequest):
 
 @app.get("/health")
 async def health():
-    return {"status": "ok", "device": DEVICE, "model_loaded": MODEL is not None}
+    return tts_core.health_payload(
+        MODEL, DEVICE, VOICES_DIR, MODEL_VERSION,
+        extra={"voice_fallback": VOICE_FALLBACK},
+    )
 
 
 # ── Entry point ───────────────────────────────────────────────────────────────
 def main():
-    global VOICES_DIR, DEFAULT_VOICE
+    global VOICES_DIR, DEFAULT_VOICE, VOICE_FALLBACK
 
     ap = argparse.ArgumentParser(
         description="Chatterbox TTS — OpenAI-compatible API server",
@@ -232,7 +253,14 @@ def main():
                     help="Directory containing reference voice files (name.wav / name.mp3)")
     ap.add_argument("--default-voice", type=str, default="default",
                     metavar="NAME",
-                    help="Voice name to use when the requested voice is not found")
+                    help="Voice used when --voice-fallback is enabled and the "
+                         "requested voice is not found")
+    ap.add_argument("--voice-fallback", action="store_true",
+                    help="Substitute --default-voice for an unknown voice name "
+                         "instead of returning 404. Off by default: the "
+                         "substitution is silent, so a typo yields a complete "
+                         "wrong-voice render. Enable for OpenAI-compatible "
+                         "clients that send their own voice names.")
     ap.add_argument("--port", type=int, default=8765,
                     help="Port to listen on")
     ap.add_argument("--host", type=str, default="127.0.0.1",
@@ -242,6 +270,7 @@ def main():
 
     VOICES_DIR = args.voices_dir
     DEFAULT_VOICE = args.default_voice
+    VOICE_FALLBACK = args.voice_fallback
 
     print(f"[chatterbox-api] Starting on {args.host}:{args.port}", flush=True)
     print(f"[chatterbox-api] OpenClaw base URL: http://host.docker.internal:{args.port}/v1", flush=True)

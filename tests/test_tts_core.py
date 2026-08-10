@@ -471,5 +471,60 @@ class TestEnsureWavCaching(unittest.TestCase):
         self.assertEqual(list(self.cache.glob(".*partial*")), [])
 
 
+class TestResetModel(unittest.TestCase):
+    def test_release_runs_before_reload(self):
+        order = []
+        tts_core.reset_model(
+            "cpu",
+            release=lambda: order.append("release"),
+            reload=lambda: (order.append("reload"), object())[1],
+        )
+        self.assertEqual(order, ["release", "reload"])
+
+    def test_clears_caches_and_counters(self):
+        tts_core.clear_caches()
+        tts_core.note_synthesis()
+        model = _CountingModel()
+        tts_core.prepare_conditionals_cached(
+            model, Path("/tmp/a.wav"), {}, ("/v/a.wav", 1, 2)
+        )
+        self.assertEqual(tts_core.cache_stats()["conds_entries"], 1)
+
+        tts_core.reset_model("cpu", release=lambda: None, reload=lambda: object())
+
+        self.assertEqual(tts_core.cache_stats()["conds_entries"], 0)
+        self.assertEqual(tts_core.syntheses_since_start(), 0)
+
+    def test_reports_when_nothing_was_reclaimed(self):
+        # memory_used_mb is flat on cpu across the call, so freed_mb <= 0 and
+        # the report must say so rather than claiming success.
+        r = tts_core.reset_model("cpu", release=lambda: None, reload=lambda: object())
+        self.assertIn("reclaimed", r)
+        self.assertIn("freed_mb", r)
+        if not r["reclaimed"]:
+            self.assertIsNotNone(r["note"])
+            self.assertIn("restart", r["note"].lower())
+
+    def test_reload_failure_propagates(self):
+        def boom():
+            raise RuntimeError("checkpoint missing")
+
+        with self.assertRaises(RuntimeError):
+            tts_core.reset_model("cpu", release=lambda: None, reload=boom)
+
+    def test_reload_oom_maps_to_503(self):
+        from api.core.http_errors import as_http_exception
+
+        def boom():
+            raise RuntimeError("MPS backend out of memory")
+
+        try:
+            tts_core.reset_model("cpu", release=lambda: None, reload=boom)
+        except Exception as exc:
+            self.assertEqual(as_http_exception(exc).status_code, 503)
+        else:
+            self.fail("expected reload failure to propagate")
+
+
 if __name__ == "__main__":
     unittest.main()

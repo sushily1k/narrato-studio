@@ -232,6 +232,55 @@ async def text_to_speech(request: TTSRequest):
         return Response(content=buf.getvalue(), media_type="audio/wav")
 
 
+@app.post("/v1/admin/reset")
+async def admin_reset():
+    """Free the model in-process and reload it, without a process restart.
+
+    Every reference must go or Python frees nothing: this module's MODEL (which
+    is `__main__` when run as a script, and is also what chatterbox_api_v2
+    falls back to reading), plus the v2 router's own _MODEL.
+    """
+    global MODEL, CAPABILITIES, MODEL_VERSION
+
+    def release():
+        global MODEL
+        import chatterbox_api_v2
+
+        MODEL = None
+        chatterbox_api_v2.set_server_state(None, VOICES_DIR)
+        main_mod = sys.modules.get("__main__")
+        if main_mod is not None and getattr(main_mod, "MODEL", None) is not None:
+            main_mod.MODEL = None
+
+    # The reloaded instance is captured here rather than rebuilt afterwards —
+    # loading twice would double both the time and the peak memory.
+    holder: dict = {}
+
+    def reload():
+        from chatterbox.tts import ChatterboxTTS
+
+        holder["model"] = ChatterboxTTS.from_pretrained(DEVICE)
+        return holder["model"]
+
+    try:
+        report = tts_core.reset_model(DEVICE, release, reload)
+    except Exception as exc:
+        raise as_http_exception(exc) from exc
+
+    import chatterbox_api_v2
+
+    MODEL = holder["model"]
+    CAPABILITIES = tts_core.detect_capabilities(MODEL)
+    MODEL_VERSION = report["model_version"]
+    chatterbox_api_v2.set_server_state(MODEL, VOICES_DIR)
+    main_mod = sys.modules.get("__main__")
+    if main_mod is not None:
+        main_mod.MODEL = MODEL
+
+    print(f"[chatterbox-api] Reset complete: {report}", flush=True)
+    return report
+
+
 @app.get("/health")
 async def health():
     return tts_core.health_payload(

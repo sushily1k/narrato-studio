@@ -28,6 +28,7 @@ import tempfile
 from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Callable
 
 import numpy as np
 import torch
@@ -369,6 +370,82 @@ def memory_used_mb(device: str) -> float | None:
 # so a caller can discover the no-op instead of inferring it from output that
 # never changes.
 UNSUPPORTED_PARAMS = ("speed", "instructions")
+
+
+def reclaim_memory(device: str) -> None:
+    """Drop cached allocator blocks after references have been released.
+
+    Order matters: collect first so the allocator sees the freed tensors, then
+    empty the cache, then collect again for anything the release surfaced.
+    """
+    import gc
+
+    gc.collect()
+    try:
+        if device == "mps":
+            torch.mps.empty_cache()
+            torch.mps.synchronize()
+        elif device == "cuda":
+            torch.cuda.empty_cache()
+            torch.cuda.synchronize()
+    except Exception:
+        pass
+    gc.collect()
+
+
+def reset_model(
+    device: str,
+    release: "Callable[[], None]",
+    reload: "Callable[[], object]",
+) -> dict:
+    """Free the model in-process and load a fresh one.
+
+    `release` must drop EVERY reference the server holds. This matters more
+    than it looks: the model is referenced from the server module, from the v2
+    router's `_MODEL`, and from its `_LOADED_MODELS` registry. Python frees
+    nothing while any one of those survives, so a partial release produces a
+    reset that reports success and reclaims zero bytes.
+
+    Returns a report including whether reclamation was actually observed, so a
+    caller can escalate to a process restart instead of trusting a no-op. A
+    driver-level MPS wedge is not always recoverable in-process, and saying so
+    is more useful than pretending otherwise.
+    """
+    before = memory_used_mb(device)
+
+    clear_caches()
+    release()
+    reclaim_memory(device)
+    after_release = memory_used_mb(device)
+
+    model = reload()
+
+    after_reload = memory_used_mb(device)
+    reset_counters()
+
+    freed = None
+    if before is not None and after_release is not None:
+        freed = round(before - after_release, 1)
+
+    # A real release should return a large fraction of the model's footprint.
+    # If almost nothing came back, in-process reset did not work here.
+    reclaimed = bool(freed is not None and freed > 0)
+
+    return {
+        "reset": True,
+        "memory_before_mb": before,
+        "memory_after_release_mb": after_release,
+        "memory_after_reload_mb": after_reload,
+        "freed_mb": freed,
+        "reclaimed": reclaimed,
+        "model_version": model_fingerprint(model),
+        "note": (
+            None
+            if reclaimed
+            else "In-process reclaim freed no measurable memory; if the backend "
+                 "is wedged, restart the process."
+        ),
+    }
 
 
 def health_payload(

@@ -247,6 +247,51 @@ async def text_to_speech(request: TTSRequest, user: User = Depends(get_current_u
         return Response(content=buf.getvalue(), media_type="audio/wav")
 
 
+@app.post("/v1/admin/reset")
+async def admin_reset(user: User = Depends(get_current_user)):
+    """Free the model in-process and reload it, without a process restart.
+
+    Releases every reference: this module's MODEL, the v2 router's _MODEL, and
+    its _LOADED_MODELS registry. Missing any one of them leaves the old model
+    alive and reclaims nothing. Standard/Multilingual are dropped too — they
+    reload on demand — since holding them defeats the point of the reset.
+    """
+    global MODEL, CAPABILITIES, MODEL_VERSION
+
+    def release():
+        global MODEL
+        from api.v2 import router as v2
+
+        MODEL = None
+        v2.set_server_state(None, settings.voices_dir, DEVICE)
+        v2._MODEL = None
+        v2._LOADED_MODELS.clear()
+
+    holder: dict = {}
+
+    def reload():
+        from chatterbox.tts_turbo import ChatterboxTurboTTS
+
+        holder["model"] = ChatterboxTurboTTS.from_pretrained(DEVICE)
+        return holder["model"]
+
+    try:
+        report = tts_core.reset_model(DEVICE, release, reload)
+    except Exception as exc:
+        raise as_http_exception(exc) from exc
+
+    from api.v2.router import register_model, set_server_state
+
+    MODEL = holder["model"]
+    CAPABILITIES = tts_core.detect_capabilities(MODEL)
+    MODEL_VERSION = report["model_version"]
+    set_server_state(MODEL, settings.voices_dir, DEVICE)
+    register_model("turbo", MODEL)
+
+    print(f"[narrato] Reset complete: {report}", flush=True)
+    return report
+
+
 @app.get("/health")
 async def health():
     return tts_core.health_payload(

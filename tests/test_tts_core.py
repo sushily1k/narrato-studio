@@ -471,6 +471,107 @@ class TestEnsureWavCaching(unittest.TestCase):
         self.assertEqual(list(self.cache.glob(".*partial*")), [])
 
 
+class _RngModel:
+    """Model stub whose 'audio' is drawn from the torch RNG.
+
+    Lets us assert seeding behaviour without loading a checkpoint: identical
+    seeding must produce identical output, and per-chunk seeding must make each
+    chunk depend only on its own index.
+    """
+
+    sr = 24000
+
+    def __init__(self):
+        self.conds = None
+        self.seen: list = []
+
+    def prepare_conditionals(self, wav_fpath, exaggeration=0.5):
+        self.conds = _FakeConds("t3", {})
+
+    def generate(self, text, **kwargs):
+        import torch as t
+
+        draw = t.rand(4)
+        self.seen.append((text, draw.tolist()))
+        return t.zeros(1, 8)
+
+
+class TestSeeding(unittest.TestCase):
+    def setUp(self):
+        import tempfile as tf
+
+        import numpy as np
+        import soundfile as sf
+
+        tts_core.clear_caches()
+        self.voices = Path(tf.mkdtemp())
+        sf.write(str(self.voices / "v.wav"), np.zeros(22050 * 8, dtype="float32"), 22050)
+        self.caps = ModelCapabilities(emotion=False, cfg=False)
+
+    def _gen(self, model, text, seed):
+        return tts_core.generate_audio(
+            model, text, "v", self.voices, "v", "cpu",
+            capabilities=self.caps, seed=seed,
+        )
+
+    def test_seed_everything_is_reproducible(self):
+        import torch as t
+
+        tts_core.seed_everything(11)
+        a = t.rand(5)
+        tts_core.seed_everything(11)
+        b = t.rand(5)
+        self.assertTrue(t.equal(a, b))
+
+    def test_same_seed_same_draws(self):
+        m1, m2 = _RngModel(), _RngModel()
+        text = "One. Two."
+        self._gen(m1, text, 42)
+        self._gen(m2, text, 42)
+        self.assertEqual([d for _, d in m1.seen], [d for _, d in m2.seen])
+
+    def test_different_seed_differs(self):
+        m1, m2 = _RngModel(), _RngModel()
+        self._gen(m1, "One. Two.", 42)
+        self._gen(m2, "One. Two.", 43)
+        self.assertNotEqual([d for _, d in m1.seen], [d for _, d in m2.seen])
+
+    def test_no_seed_leaves_sampling_free(self):
+        # Without a seed the core must not touch global RNG state, so two
+        # calls differ. (Guards against accidentally seeding to a constant.)
+        m1, m2 = _RngModel(), _RngModel()
+        self._gen(m1, "One. Two.", None)
+        self._gen(m2, "One. Two.", None)
+        self.assertNotEqual([d for _, d in m1.seen], [d for _, d in m2.seen])
+
+    def test_editing_last_chunk_leaves_earlier_chunks_identical(self):
+        # The property that makes a seed useful for corrections. Blank lines
+        # force one chunk per paragraph.
+        v1 = "First para.\n\nSecond para.\n\nThird para original."
+        v2 = "First para.\n\nSecond para.\n\nThird para corrected differently."
+        m1, m2 = _RngModel(), _RngModel()
+        self._gen(m1, v1, 777)
+        self._gen(m2, v2, 777)
+
+        self.assertEqual(len(m1.seen), 3)
+        # Chunks 0 and 1: same text, same derived seed -> same draws.
+        self.assertEqual(m1.seen[0], m2.seen[0])
+        self.assertEqual(m1.seen[1], m2.seen[1])
+        # Chunk 2: different text.
+        self.assertNotEqual(m1.seen[2][0], m2.seen[2][0])
+
+    def test_each_chunk_gets_a_distinct_seed(self):
+        # A single seed for the whole call would make chunk N depend on how
+        # much RNG chunks 1..N-1 consumed.
+        m = _RngModel()
+        self._gen(m, "Alpha.\n\nAlpha.\n\nAlpha.", 5)
+        draws = [d for _, d in m.seen]
+        self.assertEqual(len(draws), 3)
+        # Same text in every chunk, but different derived seeds -> different draws.
+        self.assertNotEqual(draws[0], draws[1])
+        self.assertNotEqual(draws[1], draws[2])
+
+
 class TestResetModel(unittest.TestCase):
     def test_release_runs_before_reload(self):
         order = []

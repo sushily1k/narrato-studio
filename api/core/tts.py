@@ -535,6 +535,22 @@ def ensure_wav(audio_path: Path, cache_dir: Path | None = None) -> Path:
     return target
 
 
+def seed_everything(seed: int) -> None:
+    """Seed every RNG the synthesis path draws from.
+
+    Two independent consumers: `torch.multinomial` for T3 token sampling, and
+    `torch.randn` in the s3gen flow-matching vocoder. Both are torch RNG, so
+    torch.manual_seed covers them (it seeds MPS and CUDA generators too).
+    random/numpy are seeded as well because they cost nothing here and remove a
+    class of surprise if a dependency reaches for them.
+    """
+    import random
+
+    random.seed(seed)
+    np.random.seed(seed % (2**32))
+    torch.manual_seed(seed)
+
+
 def _copy_conditionals(conds):
     """Shallow copy sharing tensors but not the containers.
 
@@ -601,6 +617,7 @@ def generate_audio(
     max_chars: int = DEFAULT_CHUNK_MAX_CHARS,
     capabilities: ModelCapabilities | None = None,
     allow_voice_fallback: bool = False,
+    seed: int | None = None,
 ) -> np.ndarray:
     """Synthesize `text` in `voice_name`. Returns a float32 mono array.
 
@@ -617,6 +634,11 @@ def generate_audio(
     Turbo ships min_p=0.00/top_p=0.95/top_k=1000, Standard ships
     min_p=0.05/top_p=1.0 and accepts neither top_k nor norm_loudness. Only the
     two values identical across both are set explicitly.
+
+    `seed` makes a render reproducible: the same (text, voice, seed, and
+    emotion settings) on the same machine and build produces the same audio.
+    Each chunk is seeded from `seed + index` so that editing one sentence does
+    not re-roll the others.
 
     `allow_voice_fallback` restores the old behaviour of quietly substituting
     the default voice for an unknown name. It defaults to off because the
@@ -695,6 +717,13 @@ def generate_audio(
     segments: list[np.ndarray] = []
 
     for i, chunk in enumerate(chunks):
+        # Per-chunk derived seed rather than one seed for the whole call. With
+        # a single seed, chunk N's audio depends on how much RNG chunks 1..N-1
+        # consumed, so fixing a typo in the first sentence would re-roll every
+        # sentence after it. Deriving per chunk keeps untouched chunks stable
+        # across a re-render, which is the point of having a seed at all.
+        if seed is not None:
+            seed_everything(seed + i)
         try:
             wav = model.generate(chunk, **gen_kwargs)
         except Exception as exc:

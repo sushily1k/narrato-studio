@@ -54,11 +54,13 @@ CAPABILITIES: tts_core.ModelCapabilities | None = None
 MODEL_VERSION: str = "unknown"
 
 
-def generate_audio(text: str, voice_name: str, voices_dir: Path, default_voice: str) -> np.ndarray:
+def generate_audio(text: str, voice_name: str, voices_dir: Path, default_voice: str,
+                   seed: int | None = None) -> np.ndarray:
     return tts_core.generate_audio(
         MODEL, text, voice_name, voices_dir, default_voice, DEVICE,
         capabilities=CAPABILITIES,
         allow_voice_fallback=settings.voice_fallback,
+        seed=seed,
     )
 
 
@@ -178,6 +180,9 @@ class TTSRequest(BaseModel):
     response_format: str = "wav"
     speed: float = 1.0
     instructions: str | None = None
+    # Same (input, voice, seed) on the same machine and build reproduces the
+    # audio, so a re-render shows intended changes rather than TTS drift.
+    seed: int | None = None
 
 
 @app.get("/v1/models")
@@ -218,6 +223,7 @@ async def text_to_speech(request: TTSRequest, user: User = Depends(get_current_u
             request.voice,
             settings.voices_dir,
             settings.default_voice,
+            seed=request.seed,
         )
     except Exception as exc:
         raise as_http_exception(exc) from exc

@@ -73,6 +73,7 @@ def generate_audio(
     voice_name: str,
     exaggeration: float | None = None,
     cfg_weight: float | None = None,
+    seed: int | None = None,
 ) -> np.ndarray:
     return tts_core.generate_audio(
         MODEL,
@@ -85,6 +86,7 @@ def generate_audio(
         cfg_weight=cfg_weight,
         capabilities=CAPABILITIES,
         allow_voice_fallback=VOICE_FALLBACK,
+        seed=seed,
     )
 
 
@@ -129,6 +131,10 @@ class TTSRequest(BaseModel):
     # omits these gets byte-identical audio to before emotion was wired up.
     exaggeration: float | None = None
     cfg_weight: float | None = None
+    # Reproducibility. Same (input, voice, seed, exaggeration, cfg_weight) on
+    # the same machine and build yields the same audio, so a re-render shows
+    # intended changes rather than TTS drift. Omit for fresh sampling.
+    seed: int | None = None
 
 
 @app.on_event("startup")
@@ -193,7 +199,8 @@ async def text_to_speech(request: TTSRequest):
 
     print(f"[chatterbox-api] TTS request: voice={request.voice!r} "
           f"format={request.response_format} len={len(request.input)} "
-          f"exag={request.exaggeration} cfg={request.cfg_weight}", flush=True)
+          f"exag={request.exaggeration} cfg={request.cfg_weight} "
+          f"seed={request.seed}", flush=True)
 
     try:
         audio = generate_audio(
@@ -201,6 +208,7 @@ async def text_to_speech(request: TTSRequest):
             request.voice,
             exaggeration=request.exaggeration,
             cfg_weight=request.cfg_weight,
+            seed=request.seed,
         )
     except Exception as exc:
         raise as_http_exception(exc) from exc

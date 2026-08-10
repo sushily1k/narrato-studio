@@ -1308,7 +1308,7 @@ async def upload_voice(
     file: UploadFile = File(...),
     name: str = Form(""),
     user: User = Depends(get_current_user),
-) -> dict[str, str]:
+) -> dict[str, Any]:
     import shutil
     import subprocess
     voices_dir = _get_voices_dir()

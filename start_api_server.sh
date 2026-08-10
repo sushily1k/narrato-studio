@@ -20,7 +20,7 @@ pip install uvicorn fastapi --quiet
 echo ""
 echo "  Chatterbox TTS API Server"
 echo "  ─────────────────────────────────────────────────"
-echo "  Listening on  : http://0.0.0.0:8765"
+echo "  Listening on  : http://127.0.0.1:8765 (localhost only)"
 echo "  OpenClaw URL  : http://host.docker.internal:8765/v1"
 echo "  Voices folder : $REPO_DIR/voices/"
 echo ""
@@ -34,4 +34,5 @@ echo ""
 python "$REPO_DIR/chatterbox_api_server.py" \
     --voices-dir "$REPO_DIR/voices" \
     --default-voice default \
+    --host 127.0.0.1 \
     --port 8765

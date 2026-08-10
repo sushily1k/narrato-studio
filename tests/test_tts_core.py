@@ -318,5 +318,158 @@ class TestHealthPayload(unittest.TestCase):
         self.assertEqual(tts_core.syntheses_since_start(), 0)
 
 
+class _FakeConds:
+    """Stands in for Conditionals: a .t3 attribute and a .gen dict."""
+
+    def __init__(self, t3, gen):
+        self.t3 = t3
+        self.gen = gen
+
+
+class _CountingModel:
+    """Records how often the expensive embedding actually runs."""
+
+    def __init__(self):
+        self.calls = 0
+        self.conds = None
+
+    def prepare_conditionals(self, wav_fpath, exaggeration=0.5):
+        self.calls += 1
+        self.conds = _FakeConds(f"t3-{exaggeration}", {"prompt": [1, 2, 3]})
+
+
+class TestConditionalsCache(unittest.TestCase):
+    def setUp(self):
+        tts_core.clear_caches()
+        self.model = _CountingModel()
+        self.ident = ("/voices/alice.wav", 1234, 5678)
+
+    def _prep(self, model=None, ident=None, **cond):
+        return tts_core.prepare_conditionals_cached(
+            model or self.model, Path("/tmp/alice.wav"), cond, ident or self.ident
+        )
+
+    def test_second_call_is_a_hit(self):
+        self.assertFalse(self._prep(exaggeration=0.5))
+        self.assertTrue(self._prep(exaggeration=0.5))
+        self.assertEqual(self.model.calls, 1)
+
+    def test_hit_still_populates_conds(self):
+        self._prep(exaggeration=0.5)
+        self.model.conds = None
+        self._prep(exaggeration=0.5)
+        self.assertIsNotNone(self.model.conds)
+        self.assertEqual(self.model.conds.t3, "t3-0.5")
+
+    def test_different_exaggeration_is_a_miss(self):
+        self._prep(exaggeration=0.5)
+        self._prep(exaggeration=1.2)
+        self.assertEqual(self.model.calls, 2)
+
+    def test_changed_voice_file_invalidates(self):
+        # Same path, new mtime — a re-recorded voice must not serve stale audio.
+        self._prep()
+        self._prep(ident=("/voices/alice.wav", 1234, 9999))
+        self.assertEqual(self.model.calls, 2)
+
+    def test_different_model_does_not_share(self):
+        other = _CountingModel()
+        self._prep()
+        self._prep(model=other)
+        self.assertEqual(self.model.calls, 1)
+        self.assertEqual(other.calls, 1)
+
+    def test_mutating_conds_does_not_corrupt_the_cache(self):
+        # ChatterboxTTS.generate reassigns self.conds.t3 when exaggeration
+        # differs, and Conditionals.to() mutates self.gen in place. If the
+        # cache handed out its own object, one request would corrupt the next.
+        self._prep(exaggeration=0.5)
+        self.model.conds.t3 = "MUTATED"
+        self.model.conds.gen["prompt"] = "MUTATED"
+
+        self.model.conds = None
+        self._prep(exaggeration=0.5)
+        self.assertEqual(self.model.conds.t3, "t3-0.5")
+        self.assertEqual(self.model.conds.gen["prompt"], [1, 2, 3])
+
+    def test_eviction_is_bounded(self):
+        for i in range(tts_core.CONDS_CACHE_MAX_ENTRIES + 3):
+            self._prep(ident=(f"/voices/v{i}.wav", 1, i))
+        self.assertLessEqual(
+            tts_core.cache_stats()["conds_entries"], tts_core.CONDS_CACHE_MAX_ENTRIES
+        )
+
+    def test_clear_caches_resets(self):
+        self._prep()
+        tts_core.clear_caches()
+        self.assertEqual(tts_core.cache_stats()["conds_entries"], 0)
+        self._prep()
+        self.assertEqual(self.model.calls, 2)
+
+    def test_stats_track_hits_and_misses(self):
+        self._prep()
+        self._prep()
+        self._prep()
+        s = tts_core.cache_stats()
+        self.assertEqual(s["conds_misses"], 1)
+        self.assertEqual(s["conds_hits"], 2)
+
+
+class TestEnsureWavCaching(unittest.TestCase):
+    def setUp(self):
+        import tempfile as tf
+
+        self.tmp = Path(tf.mkdtemp())
+        self.cache = Path(tf.mkdtemp())
+
+    def test_wav_passes_through_untouched(self):
+        p = self.tmp / "a.wav"
+        p.write_bytes(b"")
+        self.assertEqual(tts_core.ensure_wav(p, cache_dir=self.cache), p)
+
+    def test_conversion_is_reused_not_rewritten(self):
+        import numpy as np
+        import soundfile as sf
+
+        src = self.tmp / "voice.flac"
+        sf.write(str(src), np.zeros(22050, dtype="float32"), 22050)
+
+        first = tts_core.ensure_wav(src, cache_dir=self.cache)
+        self.assertTrue(first.exists())
+        stamp = first.stat().st_mtime_ns
+
+        second = tts_core.ensure_wav(src, cache_dir=self.cache)
+        self.assertEqual(first, second)
+        # Same file reused — not re-decoded and rewritten per request, which is
+        # what leaked 6.1 GB of orphaned temp WAVs.
+        self.assertEqual(stamp, second.stat().st_mtime_ns)
+        self.assertEqual(len(list(self.cache.glob("*.wav"))), 1)
+
+    def test_edited_source_produces_a_new_entry(self):
+        import time
+
+        import numpy as np
+        import soundfile as sf
+
+        src = self.tmp / "voice.flac"
+        sf.write(str(src), np.zeros(22050, dtype="float32"), 22050)
+        first = tts_core.ensure_wav(src, cache_dir=self.cache)
+
+        time.sleep(0.01)
+        sf.write(str(src), np.zeros(44100, dtype="float32"), 22050)
+        second = tts_core.ensure_wav(src, cache_dir=self.cache)
+
+        self.assertNotEqual(first.name, second.name)
+
+    def test_leaves_no_partial_files(self):
+        import numpy as np
+        import soundfile as sf
+
+        src = self.tmp / "voice.flac"
+        sf.write(str(src), np.zeros(22050, dtype="float32"), 22050)
+        tts_core.ensure_wav(src, cache_dir=self.cache)
+        self.assertEqual(list(self.cache.glob(".*partial*")), [])
+
+
 if __name__ == "__main__":
     unittest.main()

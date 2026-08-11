@@ -586,6 +586,61 @@ class TestSeeding(unittest.TestCase):
         self.assertNotEqual(draws[1], draws[2])
 
 
+class TestInterChunkSilence(unittest.TestCase):
+    """Callers with punctuation-aware gap logic need to opt out of ours."""
+
+    def setUp(self):
+        import tempfile as tf
+
+        import numpy as np
+        import soundfile as sf
+
+        tts_core.clear_caches()
+        self.voices = Path(tf.mkdtemp())
+        sf.write(str(self.voices / "v.wav"), np.zeros(22050 * 8, dtype="float32"), 22050)
+        self.caps = ModelCapabilities(emotion=False, cfg=False)
+        self.text = "One.\n\nTwo.\n\nThree."
+
+    def _len(self, gap):
+        m = _RngModel()
+        a = tts_core.generate_audio(
+            m, self.text, "v", self.voices, "v", "cpu",
+            capabilities=self.caps, seed=1, inter_chunk_silence=gap,
+        )
+        return len(a), len(m.seen)
+
+    def test_zero_gap_butt_joins_chunks(self):
+        # 3 chunks x 8 samples of stub audio, no padding at all.
+        total, chunks = self._len(0.0)
+        self.assertEqual(chunks, 3)
+        self.assertEqual(total, 24)
+
+    def test_default_gap_applied_when_omitted(self):
+        m = _RngModel()
+        a = tts_core.generate_audio(
+            m, self.text, "v", self.voices, "v", "cpu",
+            capabilities=self.caps, seed=1,
+        )
+        expected_gap = int(m.sr * tts_core.INTER_CHUNK_SILENCE_SEC)
+        self.assertEqual(len(a), 24 + 2 * expected_gap)
+
+    def test_larger_gap_grows_output(self):
+        self.assertGreater(self._len(1.0)[0], self._len(0.5)[0])
+
+    def test_negative_clamped_to_zero(self):
+        self.assertEqual(self._len(-3.0)[0], 24)
+
+    def test_absurd_gap_clamped_to_limit(self):
+        capped, _ = self._len(9999.0)
+        limit = int(_RngModel.sr * tts_core.MAX_INTER_CHUNK_SILENCE_SEC)
+        self.assertEqual(capped, 24 + 2 * limit)
+
+    def test_reported_in_health(self):
+        p = tts_core.health_payload(object(), "cpu", self.voices)
+        self.assertEqual(p["inter_chunk_silence_default"], 0.35)
+        self.assertIn("inter_chunk_silence_limit", p)
+
+
 class TestResetModel(unittest.TestCase):
     def test_release_runs_before_reload(self):
         order = []

@@ -42,7 +42,17 @@ DEFAULT_CHUNK_MAX_CHARS = 230
 
 # Butt-joined between chunks. No crossfade: a crossfade would overlap two
 # independently-generated utterances, which sounds worse than the gap.
+#
+# Callers may override this per request, including to 0.0. That matters for
+# clients whose own gap logic is punctuation-aware — storypipe gives a question
+# a 35% longer beat than a comma, and adds room before a short line following a
+# long one. A flat server-side gap wherever the packer happens to break would
+# throw that away. At 0.0 the caller reconstructs its own gaps from the segment
+# boundaries instead.
 INTER_CHUNK_SILENCE_SEC = 0.35
+
+# Guard rail on the override. Above this a "gap" is a bug, not a stylistic choice.
+MAX_INTER_CHUNK_SILENCE_SEC = 5.0
 
 # Ordered: the first extension that exists wins. Union of what the two servers
 # accepted separately, so this can only ever resolve more voices than before,
@@ -468,6 +478,8 @@ def health_payload(
         "chunk_max_chars_default": DEFAULT_CHUNK_MAX_CHARS,
         "chunk_max_chars_limit": MAX_CHUNK_MAX_CHARS,
         "max_audio_seconds_per_chunk": MAX_AUDIO_SECONDS_PER_CHUNK,
+        "inter_chunk_silence_default": INTER_CHUNK_SILENCE_SEC,
+        "inter_chunk_silence_limit": MAX_INTER_CHUNK_SILENCE_SEC,
         "cache": cache_stats(),
     }
     if extra:
@@ -618,6 +630,7 @@ def generate_audio(
     capabilities: ModelCapabilities | None = None,
     allow_voice_fallback: bool = False,
     seed: int | None = None,
+    inter_chunk_silence: float | None = None,
 ) -> np.ndarray:
     """Synthesize `text` in `voice_name`. Returns a float32 mono array.
 
@@ -713,7 +726,12 @@ def generate_audio(
     accepted = inspect.signature(model.generate).parameters
     gen_kwargs = {k: v for k, v in gen_kwargs.items() if k in accepted}
 
-    sent_sil = np.zeros(int(model.sr * INTER_CHUNK_SILENCE_SEC), dtype=np.float32)
+    gap_sec = (
+        INTER_CHUNK_SILENCE_SEC
+        if inter_chunk_silence is None
+        else min(MAX_INTER_CHUNK_SILENCE_SEC, max(0.0, float(inter_chunk_silence)))
+    )
+    sent_sil = np.zeros(int(model.sr * gap_sec), dtype=np.float32)
     segments: list[np.ndarray] = []
 
     for i, chunk in enumerate(chunks):
@@ -736,7 +754,7 @@ def generate_audio(
             raise
         segments.append(wav.squeeze(0).numpy().astype(np.float32))
         del wav
-        if i < len(chunks) - 1:
+        if i < len(chunks) - 1 and len(sent_sil):
             segments.append(sent_sil)
         if device == "mps":
             torch.mps.empty_cache()

@@ -55,12 +55,14 @@ MODEL_VERSION: str = "unknown"
 
 
 def generate_audio(text: str, voice_name: str, voices_dir: Path, default_voice: str,
-                   seed: int | None = None) -> np.ndarray:
+                   seed: int | None = None,
+                   inter_chunk_silence: float | None = None) -> np.ndarray:
     return tts_core.generate_audio(
         MODEL, text, voice_name, voices_dir, default_voice, DEVICE,
         capabilities=CAPABILITIES,
         allow_voice_fallback=settings.voice_fallback,
         seed=seed,
+        inter_chunk_silence=inter_chunk_silence,
     )
 
 
@@ -183,6 +185,10 @@ class TTSRequest(BaseModel):
     # Same (input, voice, seed) on the same machine and build reproduces the
     # audio, so a re-render shows intended changes rather than TTS drift.
     seed: int | None = None
+    # Inter-chunk gap in seconds. Override, including to 0.0, when your own
+    # gap logic is punctuation-aware and a flat server-side pause wherever the
+    # packer breaks would throw it away. Omit for the server default (0.35).
+    inter_chunk_silence: float | None = None
 
 
 @app.get("/v1/models")
@@ -228,6 +234,7 @@ async def text_to_speech(request: TTSRequest, user: User = Depends(get_current_u
             settings.voices_dir,
             settings.default_voice,
             seed=request.seed,
+            inter_chunk_silence=request.inter_chunk_silence,
         )
     except Exception as exc:
         raise as_http_exception(exc) from exc

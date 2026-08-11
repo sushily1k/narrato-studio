@@ -590,40 +590,84 @@ def reset_model(
     driver-level MPS wedge is not always recoverable in-process, and saying so
     is more useful than pretending otherwise.
     """
-    before = memory_used_mb(device)
+    before = memory_report(device)
 
     clear_caches()
     release()
     reclaim_memory(device)
-    after_release = memory_used_mb(device)
+    at_release = memory_report(device)
 
     model = reload()
 
-    after_reload = memory_used_mb(device)
+    after_reload = memory_report(device)
     reset_counters()
 
-    freed = None
-    if before is not None and after_release is not None:
-        freed = round(before - after_release, 1)
+    # `reclaimed` is judged on LIVE memory, not the driver pool. Measured at
+    # chunk length: a reset freed 2568 MB of a 36,092 MB driver pool — 7% —
+    # and the previous implementation called that success because it only
+    # asked whether the number went down at all. That made the flag useless
+    # exactly where it mattered: at chunk length it could never be false, so a
+    # client told to escalate to a process restart on `false` would never
+    # escalate.
+    #
+    # The driver pool inflates once to fit the largest allocation a long chunk
+    # needs and is not reclaimable in-process. It is also inert — eight
+    # consecutive chunk-length renders showed no degradation with the pool at
+    # 36 GB. So it is reported, but it is not the health signal.
+    #
+    # Live usage is the real test of whether release() actually dropped every
+    # reference. If references were retained, current_mb stays put.
+    live_before = before.get("current_mb")
+    live_at_release = at_release.get("current_mb")
 
-    # A real release should return a large fraction of the model's footprint.
-    # If almost nothing came back, in-process reset did not work here.
-    reclaimed = bool(freed is not None and freed > 0)
+    live_freed = None
+    reclaimed = None
+    if live_before is not None and live_at_release is not None:
+        live_freed = round(live_before - live_at_release, 1)
+        # Releasing the model should return most of live memory. A token drop
+        # means something is still holding a reference.
+        reclaimed = live_before <= 0 or live_freed >= 0.5 * live_before
+
+    driver_before = before.get("driver_mb")
+    driver_at_release = at_release.get("driver_mb")
+    driver_freed = (
+        round(driver_before - driver_at_release, 1)
+        if driver_before is not None and driver_at_release is not None
+        else None
+    )
+
+    note = None
+    if reclaimed is False:
+        note = (
+            "Live memory was not released — something is still holding a "
+            "reference to the model. Restart the process."
+        )
+    elif driver_freed is not None and driver_before and driver_freed < 0.2 * driver_before:
+        note = (
+            "Live memory was reclaimed, but the driver pool was retained "
+            f"({driver_at_release} MB). That is expected at chunk length and "
+            "is not a fault: the pool inflates once and is reused. Judge health "
+            "by current_mb, not by the pool."
+        )
 
     return {
         "reset": True,
-        "memory_before_mb": before,
-        "memory_after_release_mb": after_release,
-        "memory_after_reload_mb": after_reload,
-        "freed_mb": freed,
         "reclaimed": reclaimed,
+        # The signal.
+        "current_before_mb": live_before,
+        "current_after_release_mb": live_at_release,
+        "current_after_reload_mb": after_reload.get("current_mb"),
+        "current_freed_mb": live_freed,
+        # Reported for visibility; NOT the health signal. See note above.
+        "driver_before_mb": driver_before,
+        "driver_after_release_mb": driver_at_release,
+        "driver_after_reload_mb": after_reload.get("driver_mb"),
+        "driver_freed_mb": driver_freed,
+        # Back-compat: earlier clients read these two names.
+        "memory_before_mb": driver_before,
+        "freed_mb": driver_freed,
         "model_version": model_fingerprint(model),
-        "note": (
-            None
-            if reclaimed
-            else "In-process reclaim freed no measurable memory; if the backend "
-                 "is wedged, restart the process."
-        ),
+        "note": note,
     }
 
 

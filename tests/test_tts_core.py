@@ -994,15 +994,61 @@ class TestResetModel(unittest.TestCase):
         self.assertEqual(tts_core.cache_stats()["conds_entries"], 0)
         self.assertEqual(tts_core.syntheses_since_start(), 0)
 
-    def test_reports_when_nothing_was_reclaimed(self):
-        # memory_used_mb is flat on cpu across the call, so freed_mb <= 0 and
-        # the report must say so rather than claiming success.
-        r = tts_core.reset_model("cpu", release=lambda: None, reload=lambda: object())
-        self.assertIn("reclaimed", r)
-        self.assertIn("freed_mb", r)
-        if not r["reclaimed"]:
-            self.assertIsNotNone(r["note"])
-            self.assertIn("restart", r["note"].lower())
+    def _reset_with(self, reports):
+        """Run reset_model against a scripted sequence of memory_report values."""
+        from unittest import mock
+
+        it = iter(reports)
+        with mock.patch.object(tts_core, "memory_report", side_effect=lambda d: next(it)):
+            return tts_core.reset_model(
+                "mps", release=lambda: None, reload=lambda: object()
+            )
+
+    def test_driver_pool_retained_is_not_a_failure(self):
+        # Measured at chunk length: reset freed 2568 MB of a 36,092 MB pool
+        # (7%) while live memory returned to baseline. The old implementation
+        # called the 7% a success for the wrong reason; the new one must call
+        # it a success for the right one, and say the pool was retained.
+        r = self._reset_with([
+            {"current_mb": 3413.0, "driver_mb": 36092.1},   # before
+            {"current_mb": 120.0, "driver_mb": 33524.1},    # at release
+            {"current_mb": 3044.0, "driver_mb": 34422.1},   # after reload
+        ])
+        self.assertTrue(r["reclaimed"])
+        self.assertEqual(r["current_freed_mb"], 3293.0)
+        self.assertIsNotNone(r["note"])
+        self.assertIn("driver pool", r["note"].lower())
+
+    def test_retained_references_are_a_failure(self):
+        # Live memory barely moves => release() missed a reference. This is the
+        # case that must report false, and it is the one the old driver-based
+        # check could never detect at chunk length.
+        r = self._reset_with([
+            {"current_mb": 3413.0, "driver_mb": 36092.1},
+            {"current_mb": 3400.0, "driver_mb": 33524.1},   # nothing freed
+            {"current_mb": 3402.0, "driver_mb": 34422.1},
+        ])
+        self.assertFalse(r["reclaimed"])
+        self.assertIn("reference", r["note"].lower())
+        self.assertIn("restart", r["note"].lower())
+
+    def test_clean_release_needs_no_note(self):
+        r = self._reset_with([
+            {"current_mb": 3400.0, "driver_mb": 5000.0},
+            {"current_mb": 100.0, "driver_mb": 1000.0},     # pool freed too
+            {"current_mb": 3400.0, "driver_mb": 5000.0},
+        ])
+        self.assertTrue(r["reclaimed"])
+        self.assertIsNone(r["note"])
+
+    def test_back_compat_field_names_survive(self):
+        r = self._reset_with([
+            {"current_mb": 3413.0, "driver_mb": 36092.1},
+            {"current_mb": 120.0, "driver_mb": 33524.1},
+            {"current_mb": 3044.0, "driver_mb": 34422.1},
+        ])
+        self.assertEqual(r["memory_before_mb"], 36092.1)
+        self.assertEqual(r["freed_mb"], 2568.0)
 
     def test_reload_failure_propagates(self):
         def boom():

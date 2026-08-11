@@ -762,6 +762,133 @@ class TestTruncationDetection(unittest.TestCase):
         self.assertNotIn(WARNING_HEADER, r.headers)
 
 
+class TestSegmentTimestamps(unittest.TestCase):
+    """The invariants storypipe said they would code against."""
+
+    def setUp(self):
+        import tempfile as tf
+
+        import numpy as np
+        import soundfile as sf
+
+        tts_core.clear_caches()
+        self.voices = Path(tf.mkdtemp())
+        sf.write(str(self.voices / "v.wav"), np.zeros(22050 * 8, dtype="float32"), 22050)
+        self.caps = ModelCapabilities(emotion=False, cfg=False)
+        self.text = "First para here.\n\nSecond para here.\n\nThird para here."
+
+    def _run(self, gap=None, seconds=2.0):
+        segs: list = []
+        model = _LongChunkModel(seconds)
+        audio = tts_core.generate_audio(
+            model, self.text, "v", self.voices, "v", "cpu",
+            capabilities=self.caps, seed=1, inter_chunk_silence=gap,
+            segments_out=segs,
+        )
+        return audio, segs, model.sr
+
+    def test_one_segment_per_chunk(self):
+        _, segs, _ = self._run()
+        self.assertEqual(len(segs), 3)
+
+    def test_starts_at_zero(self):
+        _, segs, _ = self._run()
+        self.assertEqual(segs[0]["start"], 0.0)
+
+    def test_monotonic_and_non_overlapping(self):
+        _, segs, _ = self._run(gap=0.35)
+        for a, b in zip(segs, segs[1:]):
+            self.assertLess(a["start"], a["end"])
+            self.assertGreaterEqual(b["start"], a["end"])
+
+    def test_last_end_equals_audio_duration(self):
+        audio, segs, sr = self._run(gap=0.35)
+        self.assertAlmostEqual(segs[-1]["end"], len(audio) / sr, places=3)
+
+    def test_silence_falls_between_segments_not_inside(self):
+        gap = 0.5
+        _, segs, _ = self._run(gap=gap)
+        for a, b in zip(segs, segs[1:]):
+            self.assertAlmostEqual(b["start"] - a["end"], gap, places=3)
+        # Each segment covers only its own speech.
+        for s in segs:
+            self.assertAlmostEqual(s["end"] - s["start"], 2.0, places=3)
+
+    def test_zero_gap_makes_segments_abut_exactly(self):
+        _, segs, _ = self._run(gap=0.0)
+        for a, b in zip(segs, segs[1:]):
+            self.assertEqual(b["start"], a["end"])
+
+    def test_text_is_the_exact_chunk_not_normalized(self):
+        # punc_norm inside generate() capitalises and rewrites punctuation, so
+        # returning the spoken form would break the caller's caption join.
+        text = "first, with lower case.\n\nand: a colon here."
+        segs: list = []
+        tts_core.generate_audio(
+            _LongChunkModel(1.0), text, "v", self.voices, "v", "cpu",
+            capabilities=self.caps, segments_out=segs,
+        )
+        self.assertEqual(segs[0]["text"], "first, with lower case.")
+        self.assertEqual(segs[1]["text"], "and: a colon here.")
+
+    def test_segments_omitted_when_not_requested(self):
+        model = _LongChunkModel(1.0)
+        tts_core.generate_audio(
+            model, self.text, "v", self.voices, "v", "cpu",
+            capabilities=self.caps, segments_out=None,
+        )  # must not raise
+
+    def test_chunk_max_chars_changes_segmentation(self):
+        long_text = " ".join(f"Sentence number {i} is here." for i in range(30))
+        few: list = []
+        many: list = []
+        tts_core.generate_audio(
+            _LongChunkModel(0.5), long_text, "v", self.voices, "v", "cpu",
+            capabilities=self.caps, max_chars=450, segments_out=few,
+        )
+        tts_core.generate_audio(
+            _LongChunkModel(0.5), long_text, "v", self.voices, "v", "cpu",
+            capabilities=self.caps, max_chars=100, segments_out=many,
+        )
+        self.assertLess(len(few), len(many))
+
+    def test_chunk_max_chars_clamped_to_server_limit(self):
+        segs: list = []
+        tts_core.generate_audio(
+            _LongChunkModel(0.5), "A short line.", "v", self.voices, "v", "cpu",
+            capabilities=self.caps, max_chars=99999, segments_out=segs,
+        )
+        self.assertEqual(len(segs), 1)
+
+
+class TestTimestampedEnvelope(unittest.TestCase):
+    def test_envelope_shape(self):
+        import base64
+
+        import numpy as np
+
+        from api.core.responses import timestamped_response
+
+        audio = np.zeros(2400, dtype="float32")
+        segs = [{"text": "hi", "start": 0.0, "end": 0.1}]
+        body = timestamped_response(audio, 24000, segs)
+        self.assertEqual(body["sample_rate"], 24000)
+        self.assertEqual(body["segments"], segs)
+        self.assertNotIn("warnings", body)
+        # audio must be valid base64 of a real WAV
+        raw = base64.b64decode(body["audio"])
+        self.assertTrue(raw.startswith(b"RIFF"))
+
+    def test_warnings_included_when_present(self):
+        import numpy as np
+
+        from api.core.responses import timestamped_response
+
+        w = [{"code": "chunk_near_ceiling", "index": 0, "seconds": 34.0}]
+        body = timestamped_response(np.zeros(240, dtype="float32"), 24000, [], warnings=w)
+        self.assertEqual(body["warnings"], w)
+
+
 class TestResetModel(unittest.TestCase):
     def test_release_runs_before_reload(self):
         order = []

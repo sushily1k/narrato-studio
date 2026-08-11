@@ -689,6 +689,7 @@ def generate_audio(
     seed: int | None = None,
     inter_chunk_silence: float | None = None,
     warnings_out: list | None = None,
+    segments_out: list | None = None,
 ) -> np.ndarray:
     """Synthesize `text` in `voice_name`. Returns a float32 mono array.
 
@@ -791,6 +792,7 @@ def generate_audio(
     )
     sent_sil = np.zeros(int(model.sr * gap_sec), dtype=np.float32)
     segments: list[np.ndarray] = []
+    cursor = 0  # samples emitted so far, for exact segment offsets
 
     for i, chunk in enumerate(chunks):
         # Per-chunk derived seed rather than one seed for the whole call. With
@@ -834,9 +836,28 @@ def generate_audio(
                 flush=True,
             )
 
+        # Segment boundaries are the actual concatenation offsets, so captions
+        # cannot drift. `end` is the last SPEECH sample: inter-chunk silence
+        # falls in the gap between segments, never inside one. At
+        # inter_chunk_silence=0 the gaps vanish and segments abut exactly,
+        # which is what lets a caller apply its own punctuation-aware pauses.
+        if segments_out is not None:
+            start = cursor / model.sr
+            segments_out.append({
+                # The EXACT chunked string. Not normalized: the model applies
+                # punc_norm internally (capitalises, collapses whitespace,
+                # rewrites "..." and ":"), so the spoken text already differs
+                # from this. Callers join captions on what they sent.
+                "text": chunk,
+                "start": round(start, 3),
+                "end": round(start + len(chunk_audio) / model.sr, 3),
+            })
+        cursor += len(chunk_audio)
+
         segments.append(chunk_audio)
         if i < len(chunks) - 1 and len(sent_sil):
             segments.append(sent_sil)
+            cursor += len(sent_sil)
         if device == "mps":
             torch.mps.empty_cache()
 

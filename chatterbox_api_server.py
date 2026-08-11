@@ -34,7 +34,7 @@ from pydantic import BaseModel
 
 from api.core import tts as tts_core
 from api.core.http_errors import ERROR_HEADER, as_http_exception
-from api.core.responses import audio_response
+from api.core.responses import audio_response, timestamped_response
 
 os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
 
@@ -77,6 +77,8 @@ def generate_audio(
     seed: int | None = None,
     inter_chunk_silence: float | None = None,
     warnings_out: list | None = None,
+    segments_out: list | None = None,
+    max_chars: int | None = None,
 ) -> np.ndarray:
     return tts_core.generate_audio(
         MODEL,
@@ -92,6 +94,8 @@ def generate_audio(
         seed=seed,
         inter_chunk_silence=inter_chunk_silence,
         warnings_out=warnings_out,
+        segments_out=segments_out,
+        **({"max_chars": max_chars} if max_chars is not None else {}),
     )
 
 
@@ -144,6 +148,12 @@ class TTSRequest(BaseModel):
     # gap logic is punctuation-aware and a flat server-side pause wherever the
     # packer breaks would throw it away. Omit for the server default (0.35).
     inter_chunk_silence: float | None = None
+    # Return segment boundaries alongside the audio. Opt-in: without it the
+    # response is raw audio bytes exactly as before.
+    timestamps: bool = False
+    # Prosodic window. Larger = more sentences sharing one pitch contour, at
+    # the cost of coarser caption anchors. Capped server-side; see /health.
+    chunk_max_chars: int | None = None
 
 
 @app.on_event("startup")
@@ -216,6 +226,7 @@ async def text_to_speech(request: TTSRequest):
           f"seed={request.seed}", flush=True)
 
     warnings: list = []
+    segments: list = [] if request.timestamps else None
     try:
         audio = generate_audio(
             request.input.strip(),
@@ -225,10 +236,16 @@ async def text_to_speech(request: TTSRequest):
             seed=request.seed,
             inter_chunk_silence=request.inter_chunk_silence,
             warnings_out=warnings,
+            segments_out=segments,
+            max_chars=request.chunk_max_chars,
         )
     except Exception as exc:
         raise as_http_exception(exc) from exc
 
+    if request.timestamps:
+        return timestamped_response(
+            audio, MODEL.sr, segments, request.response_format, warnings
+        )
     return audio_response(audio, MODEL.sr, request.response_format, warnings)
 
 

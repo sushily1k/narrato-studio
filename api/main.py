@@ -28,7 +28,7 @@ from pydantic import BaseModel
 
 from api.core import tts as tts_core
 from api.core.auth import User, get_current_user
-from api.core.http_errors import as_http_exception
+from api.core.http_errors import ERROR_HEADER, as_http_exception
 
 os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
 
@@ -209,7 +209,11 @@ async def list_voices_v1():
 @app.post("/v1/audio/speech")
 async def text_to_speech(request: TTSRequest, user: User = Depends(get_current_user)):
     if not request.input or not request.input.strip():
-        raise HTTPException(status_code=400, detail="'input' text is required.")
+        raise HTTPException(
+            status_code=400,
+            detail="'input' text is required.",
+            headers={ERROR_HEADER: "empty_input"},
+        )
 
     print(
         f"[narrato] TTS request: voice={request.voice!r} "

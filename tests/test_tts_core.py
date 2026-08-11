@@ -208,8 +208,22 @@ class TestErrorTaxonomy(unittest.TestCase):
     def test_retry_after_on_503_only(self):
         from api.core.http_errors import as_http_exception
 
-        self.assertIn("Retry-After", as_http_exception(tts_core.BackendExhaustedError("x")).headers or {})
-        self.assertFalse((as_http_exception(tts_core.InvalidInputError("x")).headers or {}))
+        self.assertIn("Retry-After", as_http_exception(tts_core.BackendExhaustedError("x")).headers)
+        # Non-retryable errors still carry the error marker, just no Retry-After.
+        self.assertNotIn("Retry-After", as_http_exception(tts_core.InvalidInputError("x")).headers)
+
+    def test_every_error_carries_a_machine_readable_code(self):
+        from api.core.http_errors import ERROR_HEADER, as_http_exception
+
+        expected = {
+            tts_core.VoiceNotFoundError("v", []): "voice_not_found",
+            tts_core.ModelNotReadyError("x"): "model_not_ready",
+            tts_core.BackendExhaustedError("x"): "backend_exhausted",
+            tts_core.InvalidInputError("x"): "invalid_input",
+            ValueError("x"): "internal_error",
+        }
+        for exc, code in expected.items():
+            self.assertEqual(as_http_exception(exc).headers.get(ERROR_HEADER), code, repr(exc))
 
 
 class TestVoiceListing(unittest.TestCase):

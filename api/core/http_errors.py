@@ -19,34 +19,42 @@ from fastapi import HTTPException
 from api.core import tts as tts_core
 
 
+# Machine-readable error marker on every error this server originates.
+#
+# Requested by the storypipe client, for a concrete reason: their port-collision
+# guard treats any 404 on /v1/audio/speech as "a different service is listening
+# on this port" (it once was). Our voice-404 tripped it and reported the wrong
+# cause. The presence of this header distinguishes "Narrato said no" from "you
+# reached something that is not Narrato", without anyone matching on prose.
+#
+# A header rather than a structured `detail` body, so existing clients reading
+# `detail` as a string keep working.
+ERROR_HEADER = "X-Narrato-Error"
+
+
+def _http(status: int, detail: str, code: str, retry_after: str | None = None) -> HTTPException:
+    headers = {ERROR_HEADER: code}
+    if retry_after is not None:
+        headers["Retry-After"] = retry_after
+    return HTTPException(status_code=status, detail=detail, headers=headers)
+
+
 def as_http_exception(exc: Exception) -> HTTPException:
     if isinstance(exc, tts_core.VoiceNotFoundError):
-        return HTTPException(status_code=404, detail=str(exc))
+        return _http(404, str(exc), "voice_not_found")
 
     if isinstance(exc, tts_core.ModelNotReadyError):
-        return HTTPException(
-            status_code=503,
-            detail=str(exc),
-            headers={"Retry-After": "10"},
-        )
+        return _http(503, str(exc), "model_not_ready", retry_after="10")
 
     if isinstance(exc, tts_core.BackendExhaustedError):
-        return HTTPException(
-            status_code=503,
-            detail=str(exc),
-            headers={"Retry-After": "5"},
-        )
+        return _http(503, str(exc), "backend_exhausted", retry_after="5")
 
     if isinstance(exc, tts_core.InvalidInputError):
-        return HTTPException(status_code=422, detail=str(exc))
+        return _http(422, str(exc), "invalid_input")
 
     # A RuntimeError that never got classified can still be an allocator
     # failure raised outside the generate loop — check before defaulting to 500.
     if tts_core.is_backend_exhaustion(exc):
-        return HTTPException(
-            status_code=503,
-            detail=f"Backend unavailable: {exc}",
-            headers={"Retry-After": "5"},
-        )
+        return _http(503, f"Backend unavailable: {exc}", "backend_exhausted", retry_after="5")
 
-    return HTTPException(status_code=500, detail=f"Generation failed: {exc}")
+    return _http(500, f"Generation failed: {exc}", "internal_error")

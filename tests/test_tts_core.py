@@ -322,6 +322,57 @@ class TestHealthPayload(unittest.TestCase):
         p = tts_core.health_payload(object(), "cpu", self.tmp)
         self.assertIn("speed", p["unsupported_params"])
 
+    def test_memory_trend_distinguishes_caching_from_leak(self):
+        from unittest import mock
+
+        tts_core.reset_counters()
+        flat = {"current_mb": 3409.0, "driver_mb": 36052.0,
+                "recommended_max_mb": 25559.0, "pressure": 1.41}
+        with mock.patch.object(tts_core, "memory_report", return_value=flat):
+            for _ in range(3):
+                tts_core.note_synthesis()
+                tts_core.note_memory_sample("mps")
+
+        t = tts_core.memory_trend()
+        self.assertEqual(len(t["samples"]), 3)
+        # Flat live usage while the driver pool sits 10x above it: caching.
+        self.assertEqual(t["current_mb_delta"], 0.0)
+
+    def test_memory_trend_shows_growth(self):
+        from unittest import mock
+
+        tts_core.reset_counters()
+        for mb in (3000.0, 3500.0, 4200.0):
+            with mock.patch.object(
+                tts_core, "memory_report",
+                return_value={"current_mb": mb, "driver_mb": mb, "pressure": 0.2},
+            ):
+                tts_core.note_synthesis()
+                tts_core.note_memory_sample("mps")
+
+        t = tts_core.memory_trend()
+        self.assertEqual(t["current_mb_delta"], 1200.0)
+
+    def test_memory_trend_bounded(self):
+        from unittest import mock
+
+        tts_core.reset_counters()
+        with mock.patch.object(
+            tts_core, "memory_report",
+            return_value={"current_mb": 1.0, "driver_mb": 1.0, "pressure": 0.1},
+        ):
+            for _ in range(tts_core.MEMORY_TREND_SAMPLES + 10):
+                tts_core.note_memory_sample("mps")
+        self.assertEqual(
+            len(tts_core.memory_trend()["samples"]), tts_core.MEMORY_TREND_SAMPLES
+        )
+
+    def test_memory_trend_empty_is_safe(self):
+        tts_core.reset_counters()
+        t = tts_core.memory_trend()
+        self.assertEqual(t["samples"], [])
+        self.assertIsNone(t["current_mb_delta"])
+
     def test_memory_report_has_a_denominator(self):
         # A bare "memory used" number cannot drive a restart threshold: the
         # driver pool sits above live usage, and neither means anything
@@ -746,43 +797,18 @@ class TestTruncationDetection(unittest.TestCase):
         # Callers that do not pass a list must not crash on a near-ceiling chunk.
         self._run(33.0, None)
 
-    def test_memory_pressure_warning_when_high(self):
+    def test_high_pressure_is_not_a_warning(self):
+        # Measured: pressure sits at 1.41 across consecutive HEALTHY
+        # chunk-length renders. Warning on it would abort every scene-level
+        # render. This test exists to stop that idea coming back.
         from unittest import mock
 
-        high = {"pressure": 0.93, "driver_mb": 23000.0,
-                "current_mb": 20000.0, "recommended_max_mb": 25559.0}
+        steady = {"pressure": 1.41, "driver_mb": 36052.0,
+                  "current_mb": 3409.0, "recommended_max_mb": 25559.0}
         w = []
-        with mock.patch.object(tts_core, "memory_report", return_value=high):
+        with mock.patch.object(tts_core, "memory_report", return_value=steady):
             self._run(5.0, w)
-        codes = [x["code"] for x in w]
-        self.assertIn("memory_pressure_high", codes)
-        entry = next(x for x in w if x["code"] == "memory_pressure_high")
-        self.assertEqual(entry["pressure"], 0.93)
-        self.assertIn("reset", entry["advice"])
-
-    def test_no_pressure_warning_when_low(self):
-        from unittest import mock
-
-        low = {"pressure": 0.14, "driver_mb": 3488.0,
-               "current_mb": 3043.0, "recommended_max_mb": 25559.0}
-        w = []
-        with mock.patch.object(tts_core, "memory_report", return_value=low):
-            self._run(5.0, w)
-        self.assertEqual(w, [])
-
-    def test_pressure_unavailable_is_not_a_warning(self):
-        from unittest import mock
-
-        w = []
-        with mock.patch.object(tts_core, "memory_report", return_value={"pressure": None}):
-            self._run(5.0, w)
-        self.assertEqual(w, [])
-
-    def test_pressure_appears_in_header(self):
-        from api.core.http_errors import warning_header_value
-
-        v = warning_header_value([{"code": "memory_pressure_high", "pressure": 0.93}])
-        self.assertEqual(v, "memory_pressure_high;pressure=0.93")
+        self.assertEqual(w, [], "pressure must not raise a warning on its own")
 
     def test_header_value_is_parseable(self):
         from api.core.http_errors import warning_header_value

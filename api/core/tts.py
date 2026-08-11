@@ -25,7 +25,7 @@ import os
 import re
 import sys
 import tempfile
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
@@ -103,12 +103,29 @@ _TOKENS_PER_CHAR = 1.36
 CHUNK_TRUNCATION_WARN_RATIO = 0.75
 CHUNK_TRUNCATION_ERROR_SECONDS = 43.0
 
-# Allocator pressure (driver pool / device recommended max) at which a render
-# reports that it is approaching the wedge. Round number near a defensible
-# boundary, NOT a measured one: 1.0 is where MPS stops wanting to give this
-# process memory, and 0.85 leaves room to act before then. Revise once
-# chunk-length pressure is characterised.
-MEMORY_PRESSURE_WARN = 0.85
+# There is deliberately NO pressure threshold here.
+#
+# An earlier revision warned at driver/recommended_max >= 0.85. Measurement on
+# chunk-length work killed that idea outright:
+#
+#   chars  current_mb  driver_mb  pressure
+#     412        3409      36052      1.41
+#     421        3409      36036      1.41
+#     414        3409      36059      1.41
+#   baseline     3044       3488      0.136
+#
+# Pressure jumps to 1.41 on the FIRST long chunk and then sits there across
+# consecutive healthy renders. 1.41 is what this workload looks like when
+# everything is fine, so a 0.85 warning fires on every scene-level render and
+# a 1.1 hard stop would abort all of them. recommended_max_memory() is
+# advisory on this hardware, not a wall.
+#
+# Pressure also saturates immediately, so it carries no information after the
+# first chunk. The signal with information is `current_mb`: flat at 3409 here
+# while the driver pool inflated 10x, which is allocator caching rather than a
+# leak. A leak would show as current_mb climbing across renders — hence the
+# trend history below, which reports the shape instead of guessing a bound.
+MEMORY_TREND_SAMPLES = 20
 
 # `prepare_conditionals` asserts the reference prompt is longer than this.
 # Surfaced in the voice listing so callers can preflight instead of failing
@@ -219,6 +236,45 @@ def reset_counters() -> None:
     global _SYNTHESES_SINCE_START, _synthesis_total
     _SYNTHESES_SINCE_START = itertools.count()
     _synthesis_total = 0
+    _memory_samples.clear()
+
+
+# Live-usage history. `current_mb` is the metric that distinguishes allocator
+# caching from a leak: it stayed flat at 3409 MB across three chunk-length
+# renders while the driver pool inflated 10x. A leak shows up as this climbing.
+_memory_samples: "deque[dict]" = deque(maxlen=MEMORY_TREND_SAMPLES)
+
+
+def note_memory_sample(device: str) -> None:
+    mem = memory_report(device)
+    if mem.get("current_mb") is None:
+        return
+    _memory_samples.append({
+        "synthesis": syntheses_since_start(),
+        "current_mb": mem["current_mb"],
+        "driver_mb": mem.get("driver_mb"),
+    })
+
+
+def memory_trend() -> dict:
+    """Live-usage history, so a caller can see whether it is climbing.
+
+    Reported rather than alerted on: the shape of a real leak on this workload
+    has not been measured, and a guessed threshold here would repeat the
+    pressure-warning mistake.
+    """
+    samples = list(_memory_samples)
+    if not samples:
+        return {"samples": [], "current_mb_delta": None}
+    return {
+        "samples": samples,
+        "current_mb_first": samples[0]["current_mb"],
+        "current_mb_last": samples[-1]["current_mb"],
+        # Flat across renders => allocator caching. Climbing => investigate.
+        "current_mb_delta": round(
+            samples[-1]["current_mb"] - samples[0]["current_mb"], 1
+        ),
+    }
 
 
 @dataclass(frozen=True)
@@ -587,6 +643,7 @@ def health_payload(
         "syntheses_since_start": syntheses_since_start(),
         "memory_used_mb": memory_used_mb(device),
         "memory": memory_report(device),
+        "memory_trend": memory_trend(),
         "model_version": model_version or "unknown",
         "voices_version": voices_fingerprint(voices_dir),
         "chunk_max_chars_default": DEFAULT_CHUNK_MAX_CHARS,
@@ -922,26 +979,11 @@ def generate_audio(
     segments.clear()
     note_synthesis()
 
-    # Pressure is reported per render rather than only via /health polling, so
-    # a caller can attribute it to the request that caused it. At chunk length
-    # this can move fast enough that a poll between calls misses the climb.
-    mem = memory_report(device)
-    pressure = mem.get("pressure")
-    if pressure is not None and pressure >= MEMORY_PRESSURE_WARN:
-        if warnings_out is not None:
-            warnings_out.append({
-                "code": "memory_pressure_high",
-                "pressure": pressure,
-                "driver_mb": mem.get("driver_mb"),
-                "current_mb": mem.get("current_mb"),
-                "recommended_max_mb": mem.get("recommended_max_mb"),
-                "advice": "call POST /v1/admin/reset before the next render",
-            })
-        print(
-            f"[tts] WARNING: allocator pressure {pressure:.2f} "
-            f"({mem.get('driver_mb')} MB of {mem.get('recommended_max_mb')} MB "
-            f"recommended) — reset before the next render.",
-            flush=True,
-        )
+    # Record live usage after each render. No threshold is applied: what a
+    # leak looks like here has not been characterised, and a guessed bound on
+    # this metric would repeat the mistake the pressure warning made. The
+    # trend is reported via /health so a caller can see the shape and set
+    # policy against their own measurements.
+    note_memory_sample(device)
 
     return combined

@@ -67,6 +67,20 @@ MAX_CHUNK_MAX_CHARS = 500
 # What the 1000-token cap works out to in wall-clock audio.
 MAX_AUDIO_SECONDS_PER_CHUNK = 40
 
+# Truncation detection. The model stops at exactly 1000 speech tokens and
+# returns a chunk that ends mid-utterance, with no error — and a truncated
+# chunk is still perfectly *audible*, so no downstream silence check can catch
+# it. It has to be caught here or not at all.
+#
+# Two thresholds because the conditions differ in certainty:
+#   - At/above the plateau a chunk is unambiguously cut. Hard error.
+#   - Above the warn ratio it is suspicious. Report and let the caller decide,
+#     since they own the render economics and we do not.
+# Deliberately biased toward firing: a noisy warning is recoverable, a missed
+# truncation is not.
+CHUNK_TRUNCATION_WARN_RATIO = 0.80
+CHUNK_TRUNCATION_ERROR_SECONDS = 39.0
+
 # `prepare_conditionals` asserts the reference prompt is longer than this.
 # Surfaced in the voice listing so callers can preflight instead of failing
 # mid-render.
@@ -106,6 +120,27 @@ class ModelNotReadyError(Exception):
 
 class BackendExhaustedError(Exception):
     """Out of memory, or the accelerator is wedged -> 503, retry after reset."""
+
+
+class ChunkTruncatedError(Exception):
+    """A chunk hit the token ceiling and was cut mid-utterance -> 422.
+
+    Not a judgement call at this threshold: the audio sits at the plateau where
+    the model stops generating regardless of remaining text. Names the chunk so
+    the caller can split it rather than guess which sentence vanished.
+    """
+
+    def __init__(self, index: int, total: int, seconds: float, text: str):
+        self.index = index
+        self.total = total
+        self.seconds = seconds
+        self.text = text
+        preview = text if len(text) <= 120 else text[:117] + "..."
+        super().__init__(
+            f"Chunk {index + 1}/{total} hit the {MAX_AUDIO_SECONDS_PER_CHUNK}s "
+            f"model ceiling at {seconds:.2f}s and was truncated mid-utterance. "
+            f"Reduce chunk_max_chars or shorten this passage. Chunk text: {preview!r}"
+        )
 
 
 # Substrings that identify an allocator failure rather than a logic error.
@@ -631,6 +666,7 @@ def generate_audio(
     allow_voice_fallback: bool = False,
     seed: int | None = None,
     inter_chunk_silence: float | None = None,
+    warnings_out: list | None = None,
 ) -> np.ndarray:
     """Synthesize `text` in `voice_name`. Returns a float32 mono array.
 
@@ -752,8 +788,31 @@ def generate_audio(
                     f"Backend out of memory at chunk {i + 1}/{len(chunks)}: {exc}"
                 ) from exc
             raise
-        segments.append(wav.squeeze(0).numpy().astype(np.float32))
+        chunk_audio = wav.squeeze(0).numpy().astype(np.float32)
         del wav
+
+        # Truncation check, per chunk, before the audio is concatenated away.
+        chunk_seconds = len(chunk_audio) / model.sr
+        if chunk_seconds >= CHUNK_TRUNCATION_ERROR_SECONDS:
+            raise ChunkTruncatedError(i, len(chunks), chunk_seconds, chunk)
+        if chunk_seconds >= MAX_AUDIO_SECONDS_PER_CHUNK * CHUNK_TRUNCATION_WARN_RATIO:
+            if warnings_out is not None:
+                warnings_out.append({
+                    "code": "chunk_near_ceiling",
+                    "index": i,
+                    "chunk_count": len(chunks),
+                    "seconds": round(chunk_seconds, 2),
+                    "ceiling_seconds": MAX_AUDIO_SECONDS_PER_CHUNK,
+                    "text": chunk,
+                })
+            print(
+                f"[tts] WARNING: chunk {i + 1}/{len(chunks)} ran {chunk_seconds:.2f}s, "
+                f"within {100 - CHUNK_TRUNCATION_WARN_RATIO * 100:.0f}% of the "
+                f"{MAX_AUDIO_SECONDS_PER_CHUNK}s ceiling — may be truncated.",
+                flush=True,
+            )
+
+        segments.append(chunk_audio)
         if i < len(chunks) - 1 and len(sent_sil):
             segments.append(sent_sil)
         if device == "mps":

@@ -31,6 +31,31 @@ from api.core import tts as tts_core
 # `detail` as a string keep working.
 ERROR_HEADER = "X-Narrato-Error"
 
+# Non-fatal conditions on a 200. Exists as a header rather than only as a field
+# in the timestamps envelope, because a plain WAV response has no envelope to
+# put it in — and a truncation you can only learn about by opting into
+# timestamps is a silent truncation for everyone who does not.
+WARNING_HEADER = "X-Narrato-Warning"
+
+
+def warning_header_value(warnings: list) -> str | None:
+    """Render warnings compactly for a response header.
+
+    `chunk_near_ceiling;index=3;seconds=33.10` — parseable without JSON, and
+    the richer per-chunk detail (including the offending text) still travels in
+    the timestamps envelope when the caller asked for one.
+    """
+    if not warnings:
+        return None
+    parts = []
+    for w in warnings:
+        fields = [str(w.get("code", "warning"))]
+        for key in ("index", "seconds"):
+            if key in w:
+                fields.append(f"{key}={w[key]}")
+        parts.append(";".join(fields))
+    return ", ".join(parts)
+
 
 def _http(status: int, detail: str, code: str, retry_after: str | None = None) -> HTTPException:
     headers = {ERROR_HEADER: code}
@@ -42,6 +67,9 @@ def _http(status: int, detail: str, code: str, retry_after: str | None = None) -
 def as_http_exception(exc: Exception) -> HTTPException:
     if isinstance(exc, tts_core.VoiceNotFoundError):
         return _http(404, str(exc), "voice_not_found")
+
+    if isinstance(exc, tts_core.ChunkTruncatedError):
+        return _http(422, str(exc), "chunk_truncated")
 
     if isinstance(exc, tts_core.ModelNotReadyError):
         return _http(503, str(exc), "model_not_ready", retry_after="10")

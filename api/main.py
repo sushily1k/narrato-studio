@@ -29,6 +29,7 @@ from pydantic import BaseModel
 from api.core import tts as tts_core
 from api.core.auth import User, get_current_user
 from api.core.http_errors import ERROR_HEADER, as_http_exception
+from api.core.responses import audio_response
 
 os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
 
@@ -56,13 +57,15 @@ MODEL_VERSION: str = "unknown"
 
 def generate_audio(text: str, voice_name: str, voices_dir: Path, default_voice: str,
                    seed: int | None = None,
-                   inter_chunk_silence: float | None = None) -> np.ndarray:
+                   inter_chunk_silence: float | None = None,
+                   warnings_out: list | None = None) -> np.ndarray:
     return tts_core.generate_audio(
         MODEL, text, voice_name, voices_dir, default_voice, DEVICE,
         capabilities=CAPABILITIES,
         allow_voice_fallback=settings.voice_fallback,
         seed=seed,
         inter_chunk_silence=inter_chunk_silence,
+        warnings_out=warnings_out,
     )
 
 
@@ -227,6 +230,7 @@ async def text_to_speech(request: TTSRequest, user: User = Depends(get_current_u
         flush=True,
     )
 
+    warnings: list = []
     try:
         audio = generate_audio(
             request.input.strip(),
@@ -235,33 +239,12 @@ async def text_to_speech(request: TTSRequest, user: User = Depends(get_current_u
             settings.default_voice,
             seed=request.seed,
             inter_chunk_silence=request.inter_chunk_silence,
+            warnings_out=warnings,
         )
     except Exception as exc:
         raise as_http_exception(exc) from exc
 
-    fmt = request.response_format.lower()
-    if fmt in ("wav", "pcm"):
-        buf = io.BytesIO()
-        sf.write(buf, audio, MODEL.sr, format="WAV")
-        return Response(content=buf.getvalue(), media_type="audio/wav")
-    elif fmt in ("mp3", "opus"):
-        try:
-            from pydub import AudioSegment
-            wav_buf = io.BytesIO()
-            sf.write(wav_buf, audio, MODEL.sr, format="WAV")
-            wav_buf.seek(0)
-            seg = AudioSegment.from_wav(wav_buf)
-            mp3_buf = io.BytesIO()
-            seg.export(mp3_buf, format="mp3", bitrate="192k")
-            return Response(content=mp3_buf.getvalue(), media_type="audio/mpeg")
-        except ImportError:
-            buf = io.BytesIO()
-            sf.write(buf, audio, MODEL.sr, format="WAV")
-            return Response(content=buf.getvalue(), media_type="audio/wav")
-    else:
-        buf = io.BytesIO()
-        sf.write(buf, audio, MODEL.sr, format="WAV")
-        return Response(content=buf.getvalue(), media_type="audio/wav")
+    return audio_response(audio, MODEL.sr, request.response_format, warnings)
 
 
 @app.post("/v1/admin/reset")

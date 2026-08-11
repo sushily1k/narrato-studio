@@ -641,6 +641,106 @@ class TestInterChunkSilence(unittest.TestCase):
         self.assertIn("inter_chunk_silence_limit", p)
 
 
+class _LongChunkModel(_RngModel):
+    """Returns audio of a caller-chosen duration, to exercise the ceiling."""
+
+    def __init__(self, seconds):
+        super().__init__()
+        self.seconds = seconds
+
+    def generate(self, text, **kwargs):
+        import torch as t
+
+        super().generate(text, **kwargs)
+        return t.zeros(1, int(self.sr * self.seconds))
+
+
+class TestTruncationDetection(unittest.TestCase):
+    """A truncated chunk is still audible, so no downstream check can catch it."""
+
+    def setUp(self):
+        import tempfile as tf
+
+        import numpy as np
+        import soundfile as sf
+
+        tts_core.clear_caches()
+        self.voices = Path(tf.mkdtemp())
+        sf.write(str(self.voices / "v.wav"), np.zeros(22050 * 8, dtype="float32"), 22050)
+        self.caps = ModelCapabilities(emotion=False, cfg=False)
+
+    def _run(self, seconds, warnings=None):
+        return tts_core.generate_audio(
+            _LongChunkModel(seconds), "Only one chunk here.", "v", self.voices, "v",
+            "cpu", capabilities=self.caps, warnings_out=warnings,
+        )
+
+    def test_normal_duration_is_silent(self):
+        w = []
+        self._run(20.0, w)
+        self.assertEqual(w, [])
+
+    def test_near_ceiling_warns_without_failing(self):
+        w = []
+        self._run(33.0, w)
+        self.assertEqual(len(w), 1)
+        self.assertEqual(w[0]["code"], "chunk_near_ceiling")
+        self.assertEqual(w[0]["index"], 0)
+        self.assertEqual(w[0]["seconds"], 33.0)
+        self.assertIn("text", w[0])
+
+    def test_at_plateau_raises(self):
+        with self.assertRaises(tts_core.ChunkTruncatedError) as ctx:
+            self._run(39.5)
+        self.assertIn("truncated", str(ctx.exception).lower())
+        self.assertIn("Only one chunk here.", str(ctx.exception))
+
+    def test_truncation_maps_to_422_with_code(self):
+        from api.core.http_errors import ERROR_HEADER, as_http_exception
+
+        exc = tts_core.ChunkTruncatedError(2, 5, 39.8, "some text")
+        http = as_http_exception(exc)
+        self.assertEqual(http.status_code, 422)
+        self.assertEqual(http.headers[ERROR_HEADER], "chunk_truncated")
+        self.assertIn("3/5", str(exc))
+
+    def test_warnings_out_optional(self):
+        # Callers that do not pass a list must not crash on a near-ceiling chunk.
+        self._run(33.0, None)
+
+    def test_header_value_is_parseable(self):
+        from api.core.http_errors import warning_header_value
+
+        self.assertIsNone(warning_header_value([]))
+        v = warning_header_value([
+            {"code": "chunk_near_ceiling", "index": 3, "seconds": 33.1},
+        ])
+        self.assertEqual(v, "chunk_near_ceiling;index=3;seconds=33.1")
+
+    def test_warning_rides_every_response_format(self):
+        # The mp3 branch and the pydub fallback must carry it too — an omitted
+        # warning on one branch is a silent truncation for whoever hits it.
+        import numpy as np
+
+        from api.core.http_errors import WARNING_HEADER
+        from api.core.responses import audio_response
+
+        w = [{"code": "chunk_near_ceiling", "index": 0, "seconds": 33.0}]
+        audio = np.zeros(2400, dtype="float32")
+        for fmt in ("wav", "pcm", "mp3", "opus", "weird"):
+            r = audio_response(audio, 24000, fmt, w)
+            self.assertIn(WARNING_HEADER, r.headers, fmt)
+
+    def test_no_header_when_clean(self):
+        import numpy as np
+
+        from api.core.http_errors import WARNING_HEADER
+        from api.core.responses import audio_response
+
+        r = audio_response(np.zeros(2400, dtype="float32"), 24000, "wav", [])
+        self.assertNotIn(WARNING_HEADER, r.headers)
+
+
 class TestResetModel(unittest.TestCase):
     def test_release_runs_before_reload(self):
         order = []

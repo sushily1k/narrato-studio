@@ -14,9 +14,7 @@ Usage:
 
 import io
 import os
-import re
 import sys
-import tempfile
 from pathlib import Path
 
 import numpy as np
@@ -28,7 +26,9 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
+from api.core import tts as tts_core
 from api.core.auth import User, get_current_user
+from api.core.http_errors import as_http_exception
 
 os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
 
@@ -43,112 +43,25 @@ else:
 # ── Server state (populated at startup) ──────────────────────────────────────
 MODEL = None
 
-# ── Text chunking ─────────────────────────────────────────────────────────────
-def split_into_chunks(text: str, max_chars: int = 230) -> list[str]:
-    text = text.replace("\r\n", "\n").replace("\r", "\n")
-    paragraphs = re.split(r"\n{2,}", text.strip())
-    sent_re = re.compile(r"(?<=[.!?])\s+")
-    chunks: list[str] = []
+# ── Chunking, voice resolution and synthesis live in api/core/tts.py ─────────
+# Re-exported so existing importers keep working.
+split_into_chunks = tts_core.split_into_chunks
+resolve_voice_path = tts_core.resolve_voice_path
+ensure_wav = tts_core.ensure_wav
 
-    for para in paragraphs:
-        para = " ".join(para.split())
-        if not para:
-            continue
-        sentences = [s.strip() for s in sent_re.split(para) if s.strip()]
-        current = ""
-
-        for sentence in sentences:
-            if len(sentence) > max_chars:
-                if current:
-                    chunks.append(current.strip())
-                    current = ""
-                parts = [p.strip() for p in re.split(r"(?<=,)\s+", sentence) if p.strip()]
-                sub = ""
-                for part in parts:
-                    if len(sub) + len(part) + 1 <= max_chars:
-                        sub += (" " if sub else "") + part
-                    else:
-                        if sub:
-                            chunks.append(sub.strip())
-                        sub = part
-                if sub:
-                    current = sub
-            elif len(current) + len(sentence) + 1 <= max_chars:
-                current += (" " if current else "") + sentence
-            else:
-                if current:
-                    chunks.append(current.strip())
-                current = sentence
-
-        if current:
-            chunks.append(current.strip())
-
-    return [c for c in chunks if c]
+# What the loaded checkpoint honours; set at startup alongside MODEL.
+CAPABILITIES: tts_core.ModelCapabilities | None = None
+MODEL_VERSION: str = "unknown"
 
 
-def resolve_voice_path(voice_name: str, voices_dir: Path) -> Path | None:
-    for ext in (".wav", ".mp3", ".m4a", ".flac", ".webm", ".ogg"):
-        candidate = voices_dir / f"{voice_name}{ext}"
-        if candidate.exists():
-            return candidate
-    for ext in (".wav", ".mp3", ".m4a", ".flac", ".webm", ".ogg"):
-        candidate = voices_dir / voice_name / f"reference{ext}"
-        if candidate.exists():
-            return candidate
-    return None
-
-
-def ensure_wav(audio_path: Path) -> Path:
-    if audio_path.suffix.lower() == ".wav":
-        return audio_path
-    import torchaudio
-    waveform, sr = torchaudio.load(str(audio_path))
-    tmp = Path(tempfile.mktemp(suffix=".wav"))
-    torchaudio.save(str(tmp), waveform, sr)
-    return tmp
-
-
-def generate_audio(text: str, voice_name: str, voices_dir: Path, default_voice: str) -> np.ndarray:
-    voice_path = resolve_voice_path(voice_name, voices_dir)
-    if voice_path is None:
-        voice_path = resolve_voice_path(default_voice, voices_dir)
-    if voice_path is None:
-        raise RuntimeError(
-            f"Voice '{voice_name}' not found and no default voice available. "
-            f"Add a WAV or MP3 file to {voices_dir}/"
-        )
-
-    ref_wav = ensure_wav(voice_path)
-    MODEL.prepare_conditionals(str(ref_wav), norm_loudness=True)
-
-    chunks = split_into_chunks(text)
-    if not chunks:
-        raise RuntimeError("No text chunks parsed from input.")
-
-    sent_sil = np.zeros(int(MODEL.sr * 0.35), dtype=np.float32)
-    segments: list[np.ndarray] = []
-
-    for i, chunk in enumerate(chunks):
-        wav = MODEL.generate(
-            chunk,
-            audio_prompt_path=None,
-            temperature=0.8,
-            min_p=0.0,
-            top_p=0.95,
-            top_k=1000,
-            repetition_penalty=1.2,
-            norm_loudness=True,
-        )
-        segments.append(wav.squeeze(0).numpy().astype(np.float32))
-        del wav
-        if i < len(chunks) - 1:
-            segments.append(sent_sil)
-        if DEVICE == "mps":
-            torch.mps.empty_cache()
-
-    combined = np.concatenate(segments)
-    segments.clear()
-    return combined
+def generate_audio(text: str, voice_name: str, voices_dir: Path, default_voice: str,
+                   seed: int | None = None) -> np.ndarray:
+    return tts_core.generate_audio(
+        MODEL, text, voice_name, voices_dir, default_voice, DEVICE,
+        capabilities=CAPABILITIES,
+        allow_voice_fallback=settings.voice_fallback,
+        seed=seed,
+    )
 
 
 # ── FastAPI app ───────────────────────────────────────────────────────────────
@@ -182,7 +95,7 @@ app.mount("/files", StaticFiles(directory=str(output_dir)), name="files")
 
 @app.on_event("startup")
 async def startup_event():
-    global MODEL
+    global MODEL, CAPABILITIES, MODEL_VERSION
     from api.v2.router import set_server_state, register_model
 
     # Wire voices_dir immediately so list/upload/delete work before model loads
@@ -191,7 +104,14 @@ async def startup_event():
     from chatterbox.tts_turbo import ChatterboxTurboTTS
     print(f"[narrato] Loading Chatterbox Turbo on {DEVICE}…", flush=True)
     MODEL = ChatterboxTurboTTS.from_pretrained(DEVICE)
-    print(f"[narrato] Turbo ready. Voices dir: {settings.voices_dir.resolve()}", flush=True)
+    CAPABILITIES = tts_core.detect_capabilities(MODEL)
+    MODEL_VERSION = tts_core.model_fingerprint(MODEL)
+    print(
+        f"[narrato] Turbo ready (emotion={'yes' if CAPABILITIES.emotion else 'no'}, "
+        f"cfg={'yes' if CAPABILITIES.cfg else 'no'}, version={MODEL_VERSION}). "
+        f"Voices dir: {settings.voices_dir.resolve()}",
+        flush=True,
+    )
 
     set_server_state(MODEL, settings.voices_dir, DEVICE)
     register_model("turbo", MODEL)
@@ -260,6 +180,9 @@ class TTSRequest(BaseModel):
     response_format: str = "wav"
     speed: float = 1.0
     instructions: str | None = None
+    # Same (input, voice, seed) on the same machine and build reproduces the
+    # audio, so a re-render shows intended changes rather than TTS drift.
+    seed: int | None = None
 
 
 @app.get("/v1/models")
@@ -270,6 +193,17 @@ async def list_models():
             {"id": "narrato", "object": "model", "created": 1700000000, "owned_by": "local"},
         ],
     }
+
+
+@app.get("/v1/voices")
+async def list_voices_v1():
+    """Installed voices, for preflight validation before committing a render.
+
+    Mirrors /v2/voices with the duration and sample-rate fields that make it
+    usable as a preflight check — a prompt shorter than MIN_VOICE_SECONDS fails
+    inside prepare_conditionals once synthesis has already started.
+    """
+    return {"voices": tts_core.list_voices(settings.voices_dir)}
 
 
 @app.post("/v1/audio/speech")
@@ -289,11 +223,10 @@ async def text_to_speech(request: TTSRequest, user: User = Depends(get_current_u
             request.voice,
             settings.voices_dir,
             settings.default_voice,
+            seed=request.seed,
         )
-    except RuntimeError as exc:
-        raise HTTPException(status_code=422, detail=str(exc))
     except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"Generation failed: {exc}")
+        raise as_http_exception(exc) from exc
 
     fmt = request.response_format.lower()
     if fmt in ("wav", "pcm"):
@@ -320,15 +253,61 @@ async def text_to_speech(request: TTSRequest, user: User = Depends(get_current_u
         return Response(content=buf.getvalue(), media_type="audio/wav")
 
 
+@app.post("/v1/admin/reset")
+async def admin_reset(user: User = Depends(get_current_user)):
+    """Free the model in-process and reload it, without a process restart.
+
+    Releases every reference: this module's MODEL, the v2 router's _MODEL, and
+    its _LOADED_MODELS registry. Missing any one of them leaves the old model
+    alive and reclaims nothing. Standard/Multilingual are dropped too — they
+    reload on demand — since holding them defeats the point of the reset.
+    """
+    global MODEL, CAPABILITIES, MODEL_VERSION
+
+    def release():
+        global MODEL
+        from api.v2 import router as v2
+
+        MODEL = None
+        v2.set_server_state(None, settings.voices_dir, DEVICE)
+        v2._MODEL = None
+        v2._LOADED_MODELS.clear()
+
+    holder: dict = {}
+
+    def reload():
+        from chatterbox.tts_turbo import ChatterboxTurboTTS
+
+        holder["model"] = ChatterboxTurboTTS.from_pretrained(DEVICE)
+        return holder["model"]
+
+    try:
+        report = tts_core.reset_model(DEVICE, release, reload)
+    except Exception as exc:
+        raise as_http_exception(exc) from exc
+
+    from api.v2.router import register_model, set_server_state
+
+    MODEL = holder["model"]
+    CAPABILITIES = tts_core.detect_capabilities(MODEL)
+    MODEL_VERSION = report["model_version"]
+    set_server_state(MODEL, settings.voices_dir, DEVICE)
+    register_model("turbo", MODEL)
+
+    print(f"[narrato] Reset complete: {report}", flush=True)
+    return report
+
+
 @app.get("/health")
 async def health():
-    return {
-        "status": "ok",
-        "device": DEVICE,
-        "model_loaded": MODEL is not None,
-        "app": "narrato",
-        "version": "2.0.0",
-    }
+    return tts_core.health_payload(
+        MODEL, DEVICE, settings.voices_dir, MODEL_VERSION,
+        extra={
+            "app": "narrato",
+            "version": "2.0.0",
+            "voice_fallback": settings.voice_fallback,
+        },
+    )
 
 
 # ── Entry point ───────────────────────────────────────────────────────────────

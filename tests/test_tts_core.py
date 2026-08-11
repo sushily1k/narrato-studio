@@ -1,0 +1,631 @@
+"""Tests for the shared TTS core (api/core/tts.py).
+
+These lock in the behaviour that the 533-minute audiobook back catalogue was
+produced with. The chunker in particular must not drift: a change to chunk
+boundaries changes where silence is inserted, which changes the audio.
+"""
+
+import inspect
+import sys
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+from api.core import tts as tts_core  # noqa: E402
+from api.core.tts import ModelCapabilities, split_into_chunks  # noqa: E402
+
+
+class TestChunker(unittest.TestCase):
+    def test_packs_sentences_up_to_max_chars(self):
+        # Packing is the whole prosody benefit — sentences sharing a chunk
+        # share a pitch contour.
+        text = "One two three. Four five six. Seven eight nine."
+        self.assertEqual(len(split_into_chunks(text, max_chars=230)), 1)
+
+    def test_splits_when_pack_would_exceed_max_chars(self):
+        text = " ".join(f"Sentence number {i} here." for i in range(40))
+        chunks = split_into_chunks(text, max_chars=100)
+        self.assertGreater(len(chunks), 1)
+        for c in chunks:
+            self.assertLessEqual(len(c), 100)
+
+    def test_never_spans_a_blank_line(self):
+        # Blank lines are hard boundaries regardless of max_chars. This is why
+        # raising chunk size does nothing for text that is blank-line separated.
+        text = "First sentence.\n\nSecond sentence.\n\nThird sentence."
+        self.assertEqual(len(split_into_chunks(text, max_chars=2000)), 3)
+
+    def test_single_newlines_are_joined(self):
+        text = "First sentence.\nSecond sentence.\nThird sentence."
+        self.assertEqual(len(split_into_chunks(text, max_chars=2000)), 1)
+
+    def test_overlong_sentence_falls_back_to_comma_split(self):
+        text = "alpha, " * 60 + "omega."
+        chunks = split_into_chunks(text, max_chars=100)
+        self.assertGreater(len(chunks), 1)
+
+    def test_empty_and_whitespace_yield_no_chunks(self):
+        self.assertEqual(split_into_chunks(""), [])
+        self.assertEqual(split_into_chunks("   \n\n  \n "), [])
+
+    def test_default_max_chars_is_the_back_catalogue_value(self):
+        # 230 is what the existing renders used; changing it silently would
+        # make every past render irreproducible.
+        self.assertEqual(tts_core.DEFAULT_CHUNK_MAX_CHARS, 230)
+
+
+class TestVoiceResolution(unittest.TestCase):
+    def setUp(self):
+        import tempfile
+
+        self.tmp = Path(tempfile.mkdtemp())
+
+    def test_returns_none_when_absent(self):
+        self.assertIsNone(tts_core.resolve_voice_path("nope", self.tmp))
+
+    def test_finds_flat_file(self):
+        (self.tmp / "alice.wav").write_bytes(b"")
+        self.assertEqual(
+            tts_core.resolve_voice_path("alice", self.tmp), self.tmp / "alice.wav"
+        )
+
+    def test_finds_subdirectory_reference(self):
+        (self.tmp / "bob").mkdir()
+        (self.tmp / "bob" / "reference.mp3").write_bytes(b"")
+        self.assertEqual(
+            tts_core.resolve_voice_path("bob", self.tmp),
+            self.tmp / "bob" / "reference.mp3",
+        )
+
+    def test_extension_precedence_is_stable(self):
+        # First extension in VOICE_EXTENSIONS wins when several exist.
+        (self.tmp / "carol.mp3").write_bytes(b"")
+        (self.tmp / "carol.wav").write_bytes(b"")
+        self.assertEqual(
+            tts_core.resolve_voice_path("carol", self.tmp), self.tmp / "carol.wav"
+        )
+
+
+class _StandardLike:
+    """Mirrors ChatterboxTTS: no top_k, no norm_loudness."""
+
+    sr = 24000
+
+    def prepare_conditionals(self, wav_fpath, exaggeration=0.5):
+        ...
+
+    def generate(self, text, repetition_penalty=1.2, min_p=0.05, top_p=1.0,
+                 audio_prompt_path=None, exaggeration=0.5, cfg_weight=0.5,
+                 temperature=0.8):
+        ...
+
+
+class _TurboLike:
+    """Mirrors ChatterboxTurboTTS: has top_k and norm_loudness."""
+
+    sr = 24000
+
+    def prepare_conditionals(self, wav_fpath, exaggeration=0.5, norm_loudness=True):
+        ...
+
+    def generate(self, text, repetition_penalty=1.2, min_p=0.0, top_p=0.95,
+                 audio_prompt_path=None, exaggeration=0.0, cfg_weight=0.0,
+                 temperature=0.8, top_k=1000, norm_loudness=True):
+        ...
+
+
+class TestKwargGating(unittest.TestCase):
+    """The core must adapt to the loaded checkpoint, not assume one.
+
+    Passing Turbo's tuning to Standard raises TypeError; passing unsupported
+    emotion/cfg values only spams a warning per chunk. Both are gated.
+    """
+
+    def _gen_kwargs(self, model, caps, exaggeration=0.5, cfg_weight=None):
+        gen = {"audio_prompt_path": None, "temperature": 0.8, "repetition_penalty": 1.2}
+        if caps.emotion:
+            gen["exaggeration"] = exaggeration
+        if caps.cfg and cfg_weight is not None:
+            gen["cfg_weight"] = cfg_weight
+        accepted = inspect.signature(model.generate).parameters
+        return {k: v for k, v in gen.items() if k in accepted}
+
+    def test_standard_accepts_emotion_and_cfg(self):
+        caps = ModelCapabilities(emotion=True, cfg=True)
+        kw = self._gen_kwargs(_StandardLike(), caps, cfg_weight=0.3)
+        self.assertEqual(kw["exaggeration"], 0.5)
+        self.assertEqual(kw["cfg_weight"], 0.3)
+
+    def test_turbo_drops_both(self):
+        caps = ModelCapabilities(emotion=False, cfg=False)
+        kw = self._gen_kwargs(_TurboLike(), caps, cfg_weight=0.3)
+        self.assertNotIn("exaggeration", kw)
+        self.assertNotIn("cfg_weight", kw)
+
+    def test_sampling_params_left_at_checkpoint_defaults(self):
+        # Forcing one model's tuning onto the other degrades it, so the core
+        # sets only the two values identical across both.
+        caps = ModelCapabilities(emotion=False, cfg=False)
+        for model in (_StandardLike(), _TurboLike()):
+            kw = self._gen_kwargs(model, caps)
+            for forced in ("min_p", "top_p", "top_k", "norm_loudness"):
+                self.assertNotIn(forced, kw)
+
+    def test_norm_loudness_only_passed_where_accepted(self):
+        for model, expected in ((_StandardLike(), False), (_TurboLike(), True)):
+            accepted = "norm_loudness" in inspect.signature(
+                model.prepare_conditionals
+            ).parameters
+            self.assertEqual(accepted, expected)
+
+
+class TestErrorTaxonomy(unittest.TestCase):
+    """A memory wedge must not look like malformed input."""
+
+    def test_recognises_allocator_failures(self):
+        for msg in (
+            "MPS backend out of memory (MPS allocated: 8.00 GB)",
+            "RuntimeError: Invalid buffer size: 12.00 GB",
+            "failed to allocate 2097152 bytes",
+            "CUDA out of memory. Tried to allocate 200.00 MiB",
+        ):
+            self.assertTrue(
+                tts_core.is_backend_exhaustion(RuntimeError(msg)), msg
+            )
+        self.assertTrue(tts_core.is_backend_exhaustion(MemoryError()))
+
+    def test_does_not_misclassify_ordinary_errors(self):
+        for msg in (
+            "Audio prompt must be longer than 5 seconds!",
+            "No text chunks parsed from input.",
+            "shape mismatch in tensor",
+        ):
+            self.assertFalse(
+                tts_core.is_backend_exhaustion(RuntimeError(msg)), msg
+            )
+
+    def test_http_mapping(self):
+        from api.core.http_errors import as_http_exception
+
+        cases = [
+            (tts_core.VoiceNotFoundError("bob", ["alice"]), 404),
+            (tts_core.ModelNotReadyError("loading"), 503),
+            (tts_core.BackendExhaustedError("oom"), 503),
+            (tts_core.InvalidInputError("empty"), 422),
+            (RuntimeError("MPS backend out of memory"), 503),
+            (ValueError("something else"), 500),
+        ]
+        for exc, expected in cases:
+            self.assertEqual(as_http_exception(exc).status_code, expected, repr(exc))
+
+    def test_voice_not_found_names_the_alternatives(self):
+        exc = tts_core.VoiceNotFoundError("young_male_v4", ["young_male_v3", "sushil"])
+        self.assertIn("young_male_v4", str(exc))
+        self.assertIn("young_male_v3", str(exc))
+
+    def test_retry_after_on_503_only(self):
+        from api.core.http_errors import as_http_exception
+
+        self.assertIn("Retry-After", as_http_exception(tts_core.BackendExhaustedError("x")).headers or {})
+        self.assertFalse((as_http_exception(tts_core.InvalidInputError("x")).headers or {}))
+
+
+class TestVoiceListing(unittest.TestCase):
+    def setUp(self):
+        import tempfile
+
+        self.tmp = Path(tempfile.mkdtemp())
+
+    def test_empty_dir(self):
+        self.assertEqual(tts_core.list_voices(self.tmp), [])
+
+    def test_missing_dir(self):
+        self.assertEqual(tts_core.list_voices(self.tmp / "nope"), [])
+
+    def test_reports_duration_and_flags_short_prompts(self):
+        import numpy as np
+        import soundfile as sf
+
+        sr = 22050
+        sf.write(str(self.tmp / "longenough.wav"), np.zeros(sr * 8, dtype="float32"), sr)
+        sf.write(str(self.tmp / "tooshort.wav"), np.zeros(sr * 2, dtype="float32"), sr)
+
+        by_name = {v["name"]: v for v in tts_core.list_voices(self.tmp)}
+        self.assertAlmostEqual(by_name["longenough"]["seconds"], 8.0, places=1)
+        self.assertEqual(by_name["longenough"]["sample_rate"], sr)
+        self.assertFalse(by_name["longenough"]["too_short"])
+        # prepare_conditionals asserts > 5s, so this one would fail mid-render.
+        self.assertTrue(by_name["tooshort"]["too_short"])
+
+    def test_unreadable_file_reports_error_rather_than_vanishing(self):
+        (self.tmp / "broken.wav").write_bytes(b"not audio")
+        entry = tts_core.list_voices(self.tmp)[0]
+        self.assertEqual(entry["name"], "broken")
+        self.assertIsNone(entry["seconds"])
+        self.assertIn("error", entry)
+
+
+class TestFingerprints(unittest.TestCase):
+    def setUp(self):
+        import tempfile
+
+        self.tmp = Path(tempfile.mkdtemp())
+
+    def test_none_when_empty(self):
+        self.assertEqual(tts_core.voices_fingerprint(self.tmp), "none")
+
+    def test_changes_when_a_voice_changes(self):
+        import numpy as np
+        import soundfile as sf
+
+        sf.write(str(self.tmp / "a.wav"), np.zeros(1000, dtype="float32"), 22050)
+        before = tts_core.voices_fingerprint(self.tmp)
+        sf.write(str(self.tmp / "b.wav"), np.zeros(2000, dtype="float32"), 22050)
+        self.assertNotEqual(before, tts_core.voices_fingerprint(self.tmp))
+
+    def test_stable_across_calls(self):
+        import numpy as np
+        import soundfile as sf
+
+        sf.write(str(self.tmp / "a.wav"), np.zeros(1000, dtype="float32"), 22050)
+        self.assertEqual(
+            tts_core.voices_fingerprint(self.tmp), tts_core.voices_fingerprint(self.tmp)
+        )
+
+    def test_model_fingerprint_never_raises(self):
+        self.assertEqual(tts_core.model_fingerprint(object()), "unknown")
+
+
+class TestHealthPayload(unittest.TestCase):
+    def setUp(self):
+        import tempfile
+
+        self.tmp = Path(tempfile.mkdtemp())
+
+    def test_reports_loading_before_model_ready(self):
+        p = tts_core.health_payload(None, "cpu", self.tmp)
+        self.assertEqual(p["status"], "loading")
+        self.assertFalse(p["model_loaded"])
+
+    def test_contains_the_fields_storypipe_asked_for(self):
+        p = tts_core.health_payload(object(), "cpu", self.tmp, "chatterbox-abc123")
+        for field in (
+            "status", "device", "model_loaded", "syntheses_since_start",
+            "memory_used_mb", "model_version", "voices_version",
+            "chunk_max_chars_default", "chunk_max_chars_limit",
+            "max_audio_seconds_per_chunk",
+        ):
+            self.assertIn(field, p)
+        self.assertEqual(p["model_version"], "chatterbox-abc123")
+        self.assertEqual(p["chunk_max_chars_default"], 230)
+
+    def test_declares_accepted_but_unimplemented_params(self):
+        # `speed` is accepted by the OpenAI-compatible request model and does
+        # nothing. Declaring it beats letting a caller infer the no-op from
+        # output that never changes.
+        p = tts_core.health_payload(object(), "cpu", self.tmp)
+        self.assertIn("speed", p["unsupported_params"])
+
+    def test_synthesis_counter(self):
+        tts_core.reset_counters()
+        self.assertEqual(tts_core.syntheses_since_start(), 0)
+        tts_core.note_synthesis()
+        tts_core.note_synthesis()
+        self.assertEqual(tts_core.syntheses_since_start(), 2)
+        tts_core.reset_counters()
+        self.assertEqual(tts_core.syntheses_since_start(), 0)
+
+
+class _FakeConds:
+    """Stands in for Conditionals: a .t3 attribute and a .gen dict."""
+
+    def __init__(self, t3, gen):
+        self.t3 = t3
+        self.gen = gen
+
+
+class _CountingModel:
+    """Records how often the expensive embedding actually runs."""
+
+    def __init__(self):
+        self.calls = 0
+        self.conds = None
+
+    def prepare_conditionals(self, wav_fpath, exaggeration=0.5):
+        self.calls += 1
+        self.conds = _FakeConds(f"t3-{exaggeration}", {"prompt": [1, 2, 3]})
+
+
+class TestConditionalsCache(unittest.TestCase):
+    def setUp(self):
+        tts_core.clear_caches()
+        self.model = _CountingModel()
+        self.ident = ("/voices/alice.wav", 1234, 5678)
+
+    def _prep(self, model=None, ident=None, **cond):
+        return tts_core.prepare_conditionals_cached(
+            model or self.model, Path("/tmp/alice.wav"), cond, ident or self.ident
+        )
+
+    def test_second_call_is_a_hit(self):
+        self.assertFalse(self._prep(exaggeration=0.5))
+        self.assertTrue(self._prep(exaggeration=0.5))
+        self.assertEqual(self.model.calls, 1)
+
+    def test_hit_still_populates_conds(self):
+        self._prep(exaggeration=0.5)
+        self.model.conds = None
+        self._prep(exaggeration=0.5)
+        self.assertIsNotNone(self.model.conds)
+        self.assertEqual(self.model.conds.t3, "t3-0.5")
+
+    def test_different_exaggeration_is_a_miss(self):
+        self._prep(exaggeration=0.5)
+        self._prep(exaggeration=1.2)
+        self.assertEqual(self.model.calls, 2)
+
+    def test_changed_voice_file_invalidates(self):
+        # Same path, new mtime — a re-recorded voice must not serve stale audio.
+        self._prep()
+        self._prep(ident=("/voices/alice.wav", 1234, 9999))
+        self.assertEqual(self.model.calls, 2)
+
+    def test_different_model_does_not_share(self):
+        other = _CountingModel()
+        self._prep()
+        self._prep(model=other)
+        self.assertEqual(self.model.calls, 1)
+        self.assertEqual(other.calls, 1)
+
+    def test_mutating_conds_does_not_corrupt_the_cache(self):
+        # ChatterboxTTS.generate reassigns self.conds.t3 when exaggeration
+        # differs, and Conditionals.to() mutates self.gen in place. If the
+        # cache handed out its own object, one request would corrupt the next.
+        self._prep(exaggeration=0.5)
+        self.model.conds.t3 = "MUTATED"
+        self.model.conds.gen["prompt"] = "MUTATED"
+
+        self.model.conds = None
+        self._prep(exaggeration=0.5)
+        self.assertEqual(self.model.conds.t3, "t3-0.5")
+        self.assertEqual(self.model.conds.gen["prompt"], [1, 2, 3])
+
+    def test_eviction_is_bounded(self):
+        for i in range(tts_core.CONDS_CACHE_MAX_ENTRIES + 3):
+            self._prep(ident=(f"/voices/v{i}.wav", 1, i))
+        self.assertLessEqual(
+            tts_core.cache_stats()["conds_entries"], tts_core.CONDS_CACHE_MAX_ENTRIES
+        )
+
+    def test_clear_caches_resets(self):
+        self._prep()
+        tts_core.clear_caches()
+        self.assertEqual(tts_core.cache_stats()["conds_entries"], 0)
+        self._prep()
+        self.assertEqual(self.model.calls, 2)
+
+    def test_stats_track_hits_and_misses(self):
+        self._prep()
+        self._prep()
+        self._prep()
+        s = tts_core.cache_stats()
+        self.assertEqual(s["conds_misses"], 1)
+        self.assertEqual(s["conds_hits"], 2)
+
+
+class TestEnsureWavCaching(unittest.TestCase):
+    def setUp(self):
+        import tempfile as tf
+
+        self.tmp = Path(tf.mkdtemp())
+        self.cache = Path(tf.mkdtemp())
+
+    def test_wav_passes_through_untouched(self):
+        p = self.tmp / "a.wav"
+        p.write_bytes(b"")
+        self.assertEqual(tts_core.ensure_wav(p, cache_dir=self.cache), p)
+
+    def test_conversion_is_reused_not_rewritten(self):
+        import numpy as np
+        import soundfile as sf
+
+        src = self.tmp / "voice.flac"
+        sf.write(str(src), np.zeros(22050, dtype="float32"), 22050)
+
+        first = tts_core.ensure_wav(src, cache_dir=self.cache)
+        self.assertTrue(first.exists())
+        stamp = first.stat().st_mtime_ns
+
+        second = tts_core.ensure_wav(src, cache_dir=self.cache)
+        self.assertEqual(first, second)
+        # Same file reused — not re-decoded and rewritten per request, which is
+        # what leaked 6.1 GB of orphaned temp WAVs.
+        self.assertEqual(stamp, second.stat().st_mtime_ns)
+        self.assertEqual(len(list(self.cache.glob("*.wav"))), 1)
+
+    def test_edited_source_produces_a_new_entry(self):
+        import time
+
+        import numpy as np
+        import soundfile as sf
+
+        src = self.tmp / "voice.flac"
+        sf.write(str(src), np.zeros(22050, dtype="float32"), 22050)
+        first = tts_core.ensure_wav(src, cache_dir=self.cache)
+
+        time.sleep(0.01)
+        sf.write(str(src), np.zeros(44100, dtype="float32"), 22050)
+        second = tts_core.ensure_wav(src, cache_dir=self.cache)
+
+        self.assertNotEqual(first.name, second.name)
+
+    def test_leaves_no_partial_files(self):
+        import numpy as np
+        import soundfile as sf
+
+        src = self.tmp / "voice.flac"
+        sf.write(str(src), np.zeros(22050, dtype="float32"), 22050)
+        tts_core.ensure_wav(src, cache_dir=self.cache)
+        self.assertEqual(list(self.cache.glob(".*partial*")), [])
+
+
+class _RngModel:
+    """Model stub whose 'audio' is drawn from the torch RNG.
+
+    Lets us assert seeding behaviour without loading a checkpoint: identical
+    seeding must produce identical output, and per-chunk seeding must make each
+    chunk depend only on its own index.
+    """
+
+    sr = 24000
+
+    def __init__(self):
+        self.conds = None
+        self.seen: list = []
+
+    def prepare_conditionals(self, wav_fpath, exaggeration=0.5):
+        self.conds = _FakeConds("t3", {})
+
+    def generate(self, text, **kwargs):
+        import torch as t
+
+        draw = t.rand(4)
+        self.seen.append((text, draw.tolist()))
+        return t.zeros(1, 8)
+
+
+class TestSeeding(unittest.TestCase):
+    def setUp(self):
+        import tempfile as tf
+
+        import numpy as np
+        import soundfile as sf
+
+        tts_core.clear_caches()
+        self.voices = Path(tf.mkdtemp())
+        sf.write(str(self.voices / "v.wav"), np.zeros(22050 * 8, dtype="float32"), 22050)
+        self.caps = ModelCapabilities(emotion=False, cfg=False)
+
+    def _gen(self, model, text, seed):
+        return tts_core.generate_audio(
+            model, text, "v", self.voices, "v", "cpu",
+            capabilities=self.caps, seed=seed,
+        )
+
+    def test_seed_everything_is_reproducible(self):
+        import torch as t
+
+        tts_core.seed_everything(11)
+        a = t.rand(5)
+        tts_core.seed_everything(11)
+        b = t.rand(5)
+        self.assertTrue(t.equal(a, b))
+
+    def test_same_seed_same_draws(self):
+        m1, m2 = _RngModel(), _RngModel()
+        text = "One. Two."
+        self._gen(m1, text, 42)
+        self._gen(m2, text, 42)
+        self.assertEqual([d for _, d in m1.seen], [d for _, d in m2.seen])
+
+    def test_different_seed_differs(self):
+        m1, m2 = _RngModel(), _RngModel()
+        self._gen(m1, "One. Two.", 42)
+        self._gen(m2, "One. Two.", 43)
+        self.assertNotEqual([d for _, d in m1.seen], [d for _, d in m2.seen])
+
+    def test_no_seed_leaves_sampling_free(self):
+        # Without a seed the core must not touch global RNG state, so two
+        # calls differ. (Guards against accidentally seeding to a constant.)
+        m1, m2 = _RngModel(), _RngModel()
+        self._gen(m1, "One. Two.", None)
+        self._gen(m2, "One. Two.", None)
+        self.assertNotEqual([d for _, d in m1.seen], [d for _, d in m2.seen])
+
+    def test_editing_last_chunk_leaves_earlier_chunks_identical(self):
+        # The property that makes a seed useful for corrections. Blank lines
+        # force one chunk per paragraph.
+        v1 = "First para.\n\nSecond para.\n\nThird para original."
+        v2 = "First para.\n\nSecond para.\n\nThird para corrected differently."
+        m1, m2 = _RngModel(), _RngModel()
+        self._gen(m1, v1, 777)
+        self._gen(m2, v2, 777)
+
+        self.assertEqual(len(m1.seen), 3)
+        # Chunks 0 and 1: same text, same derived seed -> same draws.
+        self.assertEqual(m1.seen[0], m2.seen[0])
+        self.assertEqual(m1.seen[1], m2.seen[1])
+        # Chunk 2: different text.
+        self.assertNotEqual(m1.seen[2][0], m2.seen[2][0])
+
+    def test_each_chunk_gets_a_distinct_seed(self):
+        # A single seed for the whole call would make chunk N depend on how
+        # much RNG chunks 1..N-1 consumed.
+        m = _RngModel()
+        self._gen(m, "Alpha.\n\nAlpha.\n\nAlpha.", 5)
+        draws = [d for _, d in m.seen]
+        self.assertEqual(len(draws), 3)
+        # Same text in every chunk, but different derived seeds -> different draws.
+        self.assertNotEqual(draws[0], draws[1])
+        self.assertNotEqual(draws[1], draws[2])
+
+
+class TestResetModel(unittest.TestCase):
+    def test_release_runs_before_reload(self):
+        order = []
+        tts_core.reset_model(
+            "cpu",
+            release=lambda: order.append("release"),
+            reload=lambda: (order.append("reload"), object())[1],
+        )
+        self.assertEqual(order, ["release", "reload"])
+
+    def test_clears_caches_and_counters(self):
+        tts_core.clear_caches()
+        tts_core.note_synthesis()
+        model = _CountingModel()
+        tts_core.prepare_conditionals_cached(
+            model, Path("/tmp/a.wav"), {}, ("/v/a.wav", 1, 2)
+        )
+        self.assertEqual(tts_core.cache_stats()["conds_entries"], 1)
+
+        tts_core.reset_model("cpu", release=lambda: None, reload=lambda: object())
+
+        self.assertEqual(tts_core.cache_stats()["conds_entries"], 0)
+        self.assertEqual(tts_core.syntheses_since_start(), 0)
+
+    def test_reports_when_nothing_was_reclaimed(self):
+        # memory_used_mb is flat on cpu across the call, so freed_mb <= 0 and
+        # the report must say so rather than claiming success.
+        r = tts_core.reset_model("cpu", release=lambda: None, reload=lambda: object())
+        self.assertIn("reclaimed", r)
+        self.assertIn("freed_mb", r)
+        if not r["reclaimed"]:
+            self.assertIsNotNone(r["note"])
+            self.assertIn("restart", r["note"].lower())
+
+    def test_reload_failure_propagates(self):
+        def boom():
+            raise RuntimeError("checkpoint missing")
+
+        with self.assertRaises(RuntimeError):
+            tts_core.reset_model("cpu", release=lambda: None, reload=boom)
+
+    def test_reload_oom_maps_to_503(self):
+        from api.core.http_errors import as_http_exception
+
+        def boom():
+            raise RuntimeError("MPS backend out of memory")
+
+        try:
+            tts_core.reset_model("cpu", release=lambda: None, reload=boom)
+        except Exception as exc:
+            self.assertEqual(as_http_exception(exc).status_code, 503)
+        else:
+            self.fail("expected reload failure to propagate")
+
+
+if __name__ == "__main__":
+    unittest.main()

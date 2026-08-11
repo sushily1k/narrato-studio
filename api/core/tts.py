@@ -60,12 +60,29 @@ MAX_INTER_CHUNK_SILENCE_SEC = 5.0
 VOICE_EXTENSIONS = (".wav", ".mp3", ".m4a", ".flac", ".webm", ".ogg")
 
 # Upper bound we will honour for a caller-supplied chunk size. The model is
-# capped at 1000 speech tokens ≈ 40 s of audio per generate call and exceeding
-# it truncates SILENTLY, so this is a guard rail rather than a preference.
+# capped at 1000 speech tokens and exceeding it truncates SILENTLY, so this is
+# a guard rail rather than a preference.
+#
+# Measured: 500 chars produces 678 tokens (68% of the cap); 700 chars hits the
+# cap and truncates. 500 therefore keeps ~32% headroom for content that is more
+# token-dense than plain narration — pause-heavy text with questions, colons
+# and lists spends tokens on silence. Do not raise this without re-measuring
+# that case; CHUNK_TRUNCATION_ERROR_SECONDS depends on it.
 MAX_CHUNK_MAX_CHARS = 500
 
-# What the 1000-token cap works out to in wall-clock audio.
-MAX_AUDIO_SECONDS_PER_CHUNK = 40
+# What the 1000-token cap works out to in wall-clock audio. MEASURED, not
+# derived: an earlier value of 40 came from multiplying the cap by
+# S3_TOKEN_RATE = 25, but that constant is the INPUT tokenizer's rate, not the
+# generation rate. Two independent measurements put the real rate at ~22.3
+# tokens/sec:
+#     500 chars ->  678 tokens (uncapped) -> 30.48s  = 22.24 tok/s
+#     700 chars -> 1000 tokens (CAPPED)   -> 44.75s  = 22.35 tok/s
+# Truncation begins around 700 characters of ordinary narration.
+MAX_AUDIO_SECONDS_PER_CHUNK = 44.8
+
+# Chars per token, measured (678 tokens / 500 chars). Used only to explain the
+# chunk cap below; the runtime check is on duration, which is exact.
+_TOKENS_PER_CHAR = 1.36
 
 # Truncation detection. The model stops at exactly 1000 speech tokens and
 # returns a chunk that ends mid-utterance, with no error — and a truncated
@@ -78,8 +95,13 @@ MAX_AUDIO_SECONDS_PER_CHUNK = 40
 #     since they own the render economics and we do not.
 # Deliberately biased toward firing: a noisy warning is recoverable, a missed
 # truncation is not.
-CHUNK_TRUNCATION_WARN_RATIO = 0.80
-CHUNK_TRUNCATION_ERROR_SECONDS = 39.0
+#
+# The error threshold is safe to set aggressively BECAUSE of the chunk cap: at
+# MAX_CHUNK_MAX_CHARS = 500 a legitimate chunk tops out near 30s (678 tokens),
+# so nothing honest ever reaches 43s. Anything that does hit the 1000-token
+# plateau. Raising the chunk cap would invalidate that reasoning.
+CHUNK_TRUNCATION_WARN_RATIO = 0.75
+CHUNK_TRUNCATION_ERROR_SECONDS = 43.0
 
 # `prepare_conditionals` asserts the reference prompt is longer than this.
 # Surfaced in the voice listing so callers can preflight instead of failing

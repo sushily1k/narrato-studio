@@ -675,25 +675,46 @@ class TestTruncationDetection(unittest.TestCase):
             "cpu", capabilities=self.caps, warnings_out=warnings,
         )
 
+    # Derived from the constants so a re-measured ceiling cannot silently rot
+    # these thresholds out from under the tests.
+    @property
+    def warn_at(self):
+        return tts_core.MAX_AUDIO_SECONDS_PER_CHUNK * tts_core.CHUNK_TRUNCATION_WARN_RATIO
+
     def test_normal_duration_is_silent(self):
         w = []
-        self._run(20.0, w)
+        self._run(self.warn_at - 5.0, w)
         self.assertEqual(w, [])
 
     def test_near_ceiling_warns_without_failing(self):
         w = []
-        self._run(33.0, w)
+        seconds = self.warn_at + 1.0
+        self._run(seconds, w)
         self.assertEqual(len(w), 1)
         self.assertEqual(w[0]["code"], "chunk_near_ceiling")
         self.assertEqual(w[0]["index"], 0)
-        self.assertEqual(w[0]["seconds"], 33.0)
+        self.assertAlmostEqual(w[0]["seconds"], seconds, places=1)
         self.assertIn("text", w[0])
 
     def test_at_plateau_raises(self):
         with self.assertRaises(tts_core.ChunkTruncatedError) as ctx:
-            self._run(39.5)
+            self._run(tts_core.CHUNK_TRUNCATION_ERROR_SECONDS + 0.5)
         self.assertIn("truncated", str(ctx.exception).lower())
         self.assertIn("Only one chunk here.", str(ctx.exception))
+
+    def test_legitimate_max_chunk_never_trips_the_error(self):
+        # The aggressive error threshold is only safe because the chunk cap
+        # keeps honest chunks near 30s. If someone raises MAX_CHUNK_MAX_CHARS
+        # without re-measuring, this is the test that should stop them.
+        longest_honest_seconds = (
+            tts_core.MAX_CHUNK_MAX_CHARS * tts_core._TOKENS_PER_CHAR
+        ) / 22.3
+        self.assertLess(
+            longest_honest_seconds,
+            tts_core.CHUNK_TRUNCATION_ERROR_SECONDS,
+            "chunk cap allows a legitimate chunk long enough to trip the "
+            "truncation error — re-measure before raising MAX_CHUNK_MAX_CHARS",
+        )
 
     def test_truncation_maps_to_422_with_code(self):
         from api.core.http_errors import ERROR_HEADER, as_http_exception

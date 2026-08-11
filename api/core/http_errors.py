@@ -50,7 +50,7 @@ def warning_header_value(warnings: list) -> str | None:
     parts = []
     for w in warnings:
         fields = [str(w.get("code", "warning"))]
-        for key in ("index", "seconds"):
+        for key in ("index", "seconds", "pressure"):
             if key in w:
                 fields.append(f"{key}={w[key]}")
         parts.append(";".join(fields))

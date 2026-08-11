@@ -746,6 +746,44 @@ class TestTruncationDetection(unittest.TestCase):
         # Callers that do not pass a list must not crash on a near-ceiling chunk.
         self._run(33.0, None)
 
+    def test_memory_pressure_warning_when_high(self):
+        from unittest import mock
+
+        high = {"pressure": 0.93, "driver_mb": 23000.0,
+                "current_mb": 20000.0, "recommended_max_mb": 25559.0}
+        w = []
+        with mock.patch.object(tts_core, "memory_report", return_value=high):
+            self._run(5.0, w)
+        codes = [x["code"] for x in w]
+        self.assertIn("memory_pressure_high", codes)
+        entry = next(x for x in w if x["code"] == "memory_pressure_high")
+        self.assertEqual(entry["pressure"], 0.93)
+        self.assertIn("reset", entry["advice"])
+
+    def test_no_pressure_warning_when_low(self):
+        from unittest import mock
+
+        low = {"pressure": 0.14, "driver_mb": 3488.0,
+               "current_mb": 3043.0, "recommended_max_mb": 25559.0}
+        w = []
+        with mock.patch.object(tts_core, "memory_report", return_value=low):
+            self._run(5.0, w)
+        self.assertEqual(w, [])
+
+    def test_pressure_unavailable_is_not_a_warning(self):
+        from unittest import mock
+
+        w = []
+        with mock.patch.object(tts_core, "memory_report", return_value={"pressure": None}):
+            self._run(5.0, w)
+        self.assertEqual(w, [])
+
+    def test_pressure_appears_in_header(self):
+        from api.core.http_errors import warning_header_value
+
+        v = warning_header_value([{"code": "memory_pressure_high", "pressure": 0.93}])
+        self.assertEqual(v, "memory_pressure_high;pressure=0.93")
+
     def test_header_value_is_parseable(self):
         from api.core.http_errors import warning_header_value
 

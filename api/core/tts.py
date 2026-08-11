@@ -103,6 +103,13 @@ _TOKENS_PER_CHAR = 1.36
 CHUNK_TRUNCATION_WARN_RATIO = 0.75
 CHUNK_TRUNCATION_ERROR_SECONDS = 43.0
 
+# Allocator pressure (driver pool / device recommended max) at which a render
+# reports that it is approaching the wedge. Round number near a defensible
+# boundary, NOT a measured one: 1.0 is where MPS stops wanting to give this
+# process memory, and 0.85 leaves room to act before then. Revise once
+# chunk-length pressure is characterised.
+MEMORY_PRESSURE_WARN = 0.85
+
 # `prepare_conditionals` asserts the reference prompt is longer than this.
 # Surfaced in the voice listing so callers can preflight instead of failing
 # mid-render.
@@ -914,4 +921,27 @@ def generate_audio(
     combined = np.concatenate(segments)
     segments.clear()
     note_synthesis()
+
+    # Pressure is reported per render rather than only via /health polling, so
+    # a caller can attribute it to the request that caused it. At chunk length
+    # this can move fast enough that a poll between calls misses the climb.
+    mem = memory_report(device)
+    pressure = mem.get("pressure")
+    if pressure is not None and pressure >= MEMORY_PRESSURE_WARN:
+        if warnings_out is not None:
+            warnings_out.append({
+                "code": "memory_pressure_high",
+                "pressure": pressure,
+                "driver_mb": mem.get("driver_mb"),
+                "current_mb": mem.get("current_mb"),
+                "recommended_max_mb": mem.get("recommended_max_mb"),
+                "advice": "call POST /v1/admin/reset before the next render",
+            })
+        print(
+            f"[tts] WARNING: allocator pressure {pressure:.2f} "
+            f"({mem.get('driver_mb')} MB of {mem.get('recommended_max_mb')} MB "
+            f"recommended) — reset before the next render.",
+            flush=True,
+        )
+
     return combined

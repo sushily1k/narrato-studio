@@ -261,6 +261,56 @@ class TestVoiceListing(unittest.TestCase):
         self.assertIn("error", entry)
 
 
+class TestVoiceListingIsApiSurface(unittest.TestCase):
+    """These field names are a published contract, not an implementation detail.
+
+    storypipe's render preflight parses /v1/voices and keys on `name` and
+    `too_short`. Their check fails OPEN — a rename degrades it to no validation
+    at all rather than raising — so renaming a field here would silently
+    disable voice validation on their side and reintroduce the wrong-voice
+    render this work removed.
+
+    If you need to change a name, add the new one alongside the old and
+    coordinate removal. This test failing is the intended alarm.
+    """
+
+    REQUIRED_FIELDS = {"name", "file", "seconds", "sample_rate", "channels", "too_short"}
+
+    def setUp(self):
+        import tempfile as tf
+
+        import numpy as np
+        import soundfile as sf
+
+        self.tmp = Path(tf.mkdtemp())
+        sf.write(str(self.tmp / "ok.wav"), np.zeros(22050 * 8, dtype="float32"), 22050)
+        sf.write(str(self.tmp / "short.wav"), np.zeros(22050 * 2, dtype="float32"), 22050)
+
+    def test_field_names_are_stable(self):
+        for entry in tts_core.list_voices(self.tmp):
+            missing = self.REQUIRED_FIELDS - set(entry)
+            self.assertEqual(missing, set(), f"missing published fields: {missing}")
+
+    def test_too_short_is_a_bool_not_a_truthy_value(self):
+        # Their preflight branches on it directly.
+        by_name = {v["name"]: v for v in tts_core.list_voices(self.tmp)}
+        self.assertIs(by_name["ok"]["too_short"], False)
+        self.assertIs(by_name["short"]["too_short"], True)
+
+    def test_seconds_is_numeric_when_readable(self):
+        by_name = {v["name"]: v for v in tts_core.list_voices(self.tmp)}
+        self.assertIsInstance(by_name["ok"]["seconds"], float)
+
+    def test_unreadable_entry_keeps_the_same_keys(self):
+        # A broken voice must not change the shape callers parse — it reports
+        # nulls plus an `error`, so a preflight can distinguish "absent" from
+        # "present but unusable" without a KeyError.
+        (self.tmp / "broken.wav").write_bytes(b"not audio")
+        entry = next(v for v in tts_core.list_voices(self.tmp) if v["name"] == "broken")
+        self.assertEqual(self.REQUIRED_FIELDS - set(entry), set())
+        self.assertIn("error", entry)
+
+
 class TestFingerprints(unittest.TestCase):
     def setUp(self):
         import tempfile

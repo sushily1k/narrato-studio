@@ -322,6 +322,23 @@ class TestHealthPayload(unittest.TestCase):
         p = tts_core.health_payload(object(), "cpu", self.tmp)
         self.assertIn("speed", p["unsupported_params"])
 
+    def test_memory_report_has_a_denominator(self):
+        # A bare "memory used" number cannot drive a restart threshold: the
+        # driver pool sits above live usage, and neither means anything
+        # without the device ceiling to compare against.
+        r = tts_core.memory_report("cpu")
+        for field in ("current_mb", "driver_mb", "recommended_max_mb", "pressure"):
+            self.assertIn(field, r)
+
+    def test_memory_report_never_raises_on_unknown_device(self):
+        self.assertIsInstance(tts_core.memory_report("nonsense"), dict)
+
+    def test_health_carries_the_breakdown(self):
+        p = tts_core.health_payload(object(), "cpu", self.tmp)
+        self.assertIn("memory", p)
+        # Back-compat: callers already reading the flat field keep working.
+        self.assertIn("memory_used_mb", p)
+
     def test_synthesis_counter(self):
         tts_core.reset_counters()
         self.assertEqual(tts_core.syntheses_since_start(), 0)

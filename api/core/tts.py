@@ -411,26 +411,75 @@ def model_fingerprint(model) -> str:
         return "unknown"
 
 
+_MB = 1024 * 1024
+
+
 def memory_used_mb(device: str) -> float | None:
-    """Accelerator memory in use, so callers can restart on real pressure."""
+    """Accelerator memory in use. Kept for callers already reading this field.
+
+    This is the DRIVER pool high-water, not live usage — see memory_report()
+    for the breakdown. On its own it cannot support a restart threshold,
+    because it has no denominator.
+    """
     try:
         if device == "mps":
-            # driver_allocated is the number that tracks the wedge; the
-            # current_allocated figure omits cached blocks.
             fn = getattr(torch.mps, "driver_allocated_memory", None) or getattr(
                 torch.mps, "current_allocated_memory", None
             )
-            return round(fn() / (1024 * 1024), 1) if fn else None
+            return round(fn() / _MB, 1) if fn else None
         if device == "cuda":
-            return round(torch.cuda.memory_allocated() / (1024 * 1024), 1)
+            return round(torch.cuda.memory_allocated() / _MB, 1)
         import resource
 
         rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
         # macOS reports bytes, Linux kibibytes.
-        divisor = 1024 * 1024 if sys.platform == "darwin" else 1024
+        divisor = _MB if sys.platform == "darwin" else 1024
         return round(rss / divisor, 1)
     except Exception:
         return None
+
+
+def memory_report(device: str) -> dict:
+    """Live usage, pool high-water, and the device limit — with a ratio.
+
+    A single "memory used" number is not enough to drive a restart policy, and
+    reporting only one was a real gap: the driver pool can sit far above live
+    usage, and neither means anything without the ceiling to compare against.
+
+    `recommended_max_mb` is what MPS considers safe for this process.
+    `pressure` is driver/recommended_max. At or above 1.0 the allocator is past
+    what the device wants to give it, which is the condition that precedes the
+    wedge — that is the number worth alerting on, not raw megabytes, because
+    the raw figure is meaningless across machines with different memory.
+    """
+    out: dict = {
+        "current_mb": None,
+        "driver_mb": None,
+        "recommended_max_mb": None,
+        "pressure": None,
+    }
+    try:
+        if device == "mps":
+            cur = getattr(torch.mps, "current_allocated_memory", None)
+            drv = getattr(torch.mps, "driver_allocated_memory", None)
+            rec = getattr(torch.mps, "recommended_max_memory", None)
+            if cur:
+                out["current_mb"] = round(cur() / _MB, 1)
+            if drv:
+                out["driver_mb"] = round(drv() / _MB, 1)
+            if rec:
+                out["recommended_max_mb"] = round(rec() / _MB, 1)
+        elif device == "cuda":
+            out["current_mb"] = round(torch.cuda.memory_allocated() / _MB, 1)
+            out["driver_mb"] = round(torch.cuda.memory_reserved() / _MB, 1)
+            free, total = torch.cuda.mem_get_info()
+            out["recommended_max_mb"] = round(total / _MB, 1)
+
+        if out["driver_mb"] and out["recommended_max_mb"]:
+            out["pressure"] = round(out["driver_mb"] / out["recommended_max_mb"], 3)
+    except Exception:
+        pass
+    return out
 
 
 # Accepted by the OpenAI-compatible request model but not implemented. Declared
@@ -530,6 +579,7 @@ def health_payload(
         "model_loaded": model is not None,
         "syntheses_since_start": syntheses_since_start(),
         "memory_used_mb": memory_used_mb(device),
+        "memory": memory_report(device),
         "model_version": model_version or "unknown",
         "voices_version": voices_fingerprint(voices_dir),
         "chunk_max_chars_default": DEFAULT_CHUNK_MAX_CHARS,

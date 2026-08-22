@@ -6,6 +6,7 @@ boundaries changes where silence is inserted, which changes the audio.
 """
 
 import inspect
+import os
 import sys
 import unittest
 from pathlib import Path
@@ -1119,6 +1120,108 @@ class TestResetModel(unittest.TestCase):
             self.assertEqual(as_http_exception(exc).status_code, 503)
         else:
             self.fail("expected reload failure to propagate")
+
+
+class TestAllocatorCeiling(unittest.TestCase):
+    """The allocator's heap ceiling, which is set at launch or not at all.
+
+    What these pin down cost a render a ~150x slowdown on 2026-08-16 and read as
+    a hung server. Nothing was wrong with the model, the request or the machine:
+    PyTorch's default high-watermark ratio of 1.7 let the MPS allocator reserve
+    up to 42 GB on a 32 GB Mac, scene-length chunks took it to 36 GB on the
+    first call, and the OS paged the difference into a swap file that then had
+    500 MB left. It stayed invisible because the one number that explains it —
+    the ratio — was never reported anywhere.
+    """
+
+    def tearDown(self):
+        os.environ.pop("PYTORCH_MPS_HIGH_WATERMARK_RATIO", None)
+        os.environ.pop("PYTORCH_MPS_LOW_WATERMARK_RATIO", None)
+
+    def test_unset_reports_pytorch_default_rather_than_none(self):
+        # "Not configured" is not "no ceiling in play" — it is 1.7, and
+        # reporting None would hide exactly the case that caused the incident.
+        os.environ.pop("PYTORCH_MPS_HIGH_WATERMARK_RATIO", None)
+        self.assertEqual(tts_core.high_watermark_ratio(), 1.7)
+
+    def test_reads_the_environment_the_allocator_read(self):
+        os.environ["PYTORCH_MPS_HIGH_WATERMARK_RATIO"] = "0.7"
+        self.assertEqual(tts_core.high_watermark_ratio(), 0.7)
+
+    def test_unparseable_is_none_not_a_crash(self):
+        os.environ["PYTORCH_MPS_HIGH_WATERMARK_RATIO"] = "seven tenths"
+        self.assertIsNone(tts_core.high_watermark_ratio())
+
+    def test_memory_report_carries_the_ceiling(self):
+        os.environ["PYTORCH_MPS_HIGH_WATERMARK_RATIO"] = "0.7"
+        self.assertEqual(tts_core.memory_report("cpu")["high_watermark_ratio"], 0.7)
+
+    def test_memory_report_carries_both_watermarks(self):
+        # Both, because they only mean anything as a pair — see the launcher.
+        report = tts_core.memory_report("cpu")
+        self.assertIn("high_watermark_ratio", report)
+        self.assertIn("low_watermark_ratio", report)
+
+    def _launcher_ratio(self, name: str) -> float:
+        launcher = (Path(__file__).resolve().parents[1] / "start_api_server.sh").read_text()
+        line = next(
+            (ln for ln in launcher.splitlines()
+             if ln.strip().startswith(f"export {name}=")),
+            None,
+        )
+        self.assertIsNotNone(line, f"start_api_server.sh must set {name}")
+        # Overridable without editing the file, so a machine with more memory
+        # is not stuck with this one's ceiling.
+        self.assertIn(f"${{{name}:-", line)
+        return float(line.split(":-", 1)[1].split("}", 1)[0])
+
+    def test_launcher_caps_the_heap_below_the_device_recommendation(self):
+        # The fix has to live in the launcher: the allocator reads the variables
+        # once, at init, so setting them anywhere else is a no-op.
+        self.assertLess(self._launcher_ratio("PYTORCH_MPS_HIGH_WATERMARK_RATIO"), 1.0)
+
+    def test_launcher_lowers_the_low_watermark_with_it(self):
+        """Lowering only the high watermark does not cap anything — it stops the
+        server from booting.
+
+        Measured 2026-08-16 on torch 2.6.0: with the high ratio at 0.05 and the
+        low one left at its 1.4 default, the first `torch.mps` call raises
+        `RuntimeError: invalid low watermark ratio 1.4`. With both set, the
+        allocator stops dead at the ceiling (1.00 GB pool against a 1.25 GB cap)
+        and raises a normal MPS OOM, which is the recoverable case.
+        """
+        low = self._launcher_ratio("PYTORCH_MPS_LOW_WATERMARK_RATIO")
+        high = self._launcher_ratio("PYTORCH_MPS_HIGH_WATERMARK_RATIO")
+        self.assertLessEqual(low, high)
+
+
+class TestReclaimAfterRender(unittest.TestCase):
+    """Live usage must not start each request from the last one's high-water."""
+
+    def setUp(self):
+        import tempfile as tf
+
+        import numpy as np
+        import soundfile as sf
+
+        tts_core.clear_caches()
+        self.voices = Path(tf.mkdtemp())
+        sf.write(str(self.voices / "v.wav"), np.zeros(22050 * 8, dtype="float32"), 22050)
+
+    def test_generate_audio_reclaims_when_the_render_is_done(self):
+        # The per-chunk empty_cache() runs while that chunk's tensors are still
+        # referenced, so it can only return what nothing is holding.
+        calls: list = []
+        original = tts_core.reclaim_memory
+        tts_core.reclaim_memory = calls.append
+        try:
+            tts_core.generate_audio(
+                _LongChunkModel(1.0), "One two three.", "v", self.voices, "v", "cpu",
+                capabilities=ModelCapabilities(emotion=False, cfg=False),
+            )
+        finally:
+            tts_core.reclaim_memory = original
+        self.assertEqual(calls, ["cpu"])
 
 
 if __name__ == "__main__":

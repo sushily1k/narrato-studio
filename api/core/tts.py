@@ -502,6 +502,46 @@ def memory_used_mb(device: str) -> float | None:
         return None
 
 
+# PyTorch's own defaults when the variables are unset. Named because the
+# numbers are load-bearing: at a high ratio of 1.7 the MPS allocator may
+# reserve 42 GB on a 32 GB machine before it is required to free anything,
+# which is not a limit at all on this hardware. `start_api_server.sh` sets both
+# and explains why.
+#
+# They are a pair, and that is not cosmetic: torch refuses to initialise MPS at
+# all when high < low ("invalid low watermark ratio 1.4"), so lowering only the
+# high one takes the server down on boot instead of making it leaner.
+DEFAULT_MPS_HIGH_WATERMARK_RATIO = 1.7
+DEFAULT_MPS_LOW_WATERMARK_RATIO = 1.4
+
+
+def _ratio(name: str, default: float) -> float | None:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    try:
+        return float(raw)
+    except ValueError:
+        return None
+
+
+def high_watermark_ratio() -> float | None:
+    """The allocator's hard heap ceiling, as a fraction of recommended_max.
+
+    Read from the environment rather than from torch, which exposes no getter.
+    That is honest about what this is: a value the allocator read once at init.
+    Setting the variable in a running process changes nothing, so this reports
+    what the process was *started* with — the question worth asking when a
+    render is crawling.
+    """
+    return _ratio("PYTORCH_MPS_HIGH_WATERMARK_RATIO", DEFAULT_MPS_HIGH_WATERMARK_RATIO)
+
+
+def low_watermark_ratio() -> float | None:
+    """Where the allocator begins returning cached blocks instead of growing."""
+    return _ratio("PYTORCH_MPS_LOW_WATERMARK_RATIO", DEFAULT_MPS_LOW_WATERMARK_RATIO)
+
+
 def memory_report(device: str) -> dict:
     """Live usage, pool high-water, and the device limit — with a ratio.
 
@@ -514,12 +554,21 @@ def memory_report(device: str) -> dict:
     what the device wants to give it, which is the condition that precedes the
     wedge — that is the number worth alerting on, not raw megabytes, because
     the raw figure is meaningless across machines with different memory.
+
+    `high_watermark_ratio` is the ceiling the allocator is actually working
+    under, and it is reported because it is the number that explains all the
+    others — it was invisible through the whole 2026-08-16 investigation. A
+    pressure of 1.41 is not a misbehaving allocator when the ratio is PyTorch's
+    default 1.7; it is an allocator doing exactly what it was permitted to do,
+    on a machine with less RAM than the permission implies.
     """
     out: dict = {
         "current_mb": None,
         "driver_mb": None,
         "recommended_max_mb": None,
         "pressure": None,
+        "high_watermark_ratio": high_watermark_ratio(),
+        "low_watermark_ratio": low_watermark_ratio(),
     }
     try:
         if device == "mps":
@@ -1022,6 +1071,15 @@ def generate_audio(
     combined = np.concatenate(segments)
     segments.clear()
     note_synthesis()
+
+    # The per-chunk `empty_cache()` above runs while the chunk's own tensors are
+    # still referenced, so it can only return blocks nothing is holding. Once
+    # the audio is out of torch and into numpy there is far more to give back,
+    # and a collect-then-flush here is what actually returns it. It does not
+    # shrink the driver heap on MPS — nothing does, which is why the ceiling is
+    # set at launch — but it keeps live usage flat across a long render instead
+    # of letting each request start from the last one's high-water mark.
+    reclaim_memory(device)
 
     # Record live usage after each render. No threshold is applied: what a
     # leak looks like here has not been characterised, and a guessed bound on

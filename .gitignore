@@ -82,3 +82,6 @@ studio/node_modules/
 # Narrato project state (runtime file, not source)
 .narrato_project.json
 output/
+
+# graphify output (regenerable)
+graphify-out/
